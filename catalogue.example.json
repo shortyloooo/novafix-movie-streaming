@@ -1,0 +1,23 @@
+{
+  "items": [
+    {
+      "externalId": "example-show-s01e01",
+      "title": "The first episode",
+      "url": "https://your-media-server.example/show/s01e01.mp4",
+      "type": "episode",
+      "series": "My show",
+      "season": 1,
+      "episode": 1,
+      "year": "2026",
+      "releaseDate": "2026-10-25",
+      "duration": "42 min",
+      "genre": "Drama",
+      "description": "An episode from your authorized media library.",
+      "poster": "https://your-media-server.example/show/poster.jpg",
+      "subtitles": [
+        { "lang": "en", "label": "English", "url": "https://your-media-server.example/show/s01e01.en.vtt" },
+        { "lang": "zh", "label": "中文", "url": "https://your-media-server.example/show/s01e01.zh.vtt" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,215 @@
+import http from 'node:http';
+import { promises as fs, createReadStream, createWriteStream } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import os from 'node:os';
+import { pipeline } from 'node:stream/promises';
+import { Transform } from 'node:stream';
+import { randomUUID } from 'node:crypto';
+import { createCatalogueBrowser } from './catalogue.mjs';
+import { contentAllowed } from './policy.mjs';
+import { scrapeCatalogue, resolvePlayback, findSubtitle, getSeriesDetails, getSeriesEpisodes } from './sources.mjs';
+import { createSession, getSession, addSubtitle, serveStream } from './relay.mjs';
+import { httpUrl, normalizeItem, toVtt, byteRange, DEMOS } from './lib.mjs';
+
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const DATA = path.join(ROOT, 'data/library.json');
+const MEDIA = path.join(ROOT, 'media');
+const PORT = Number(process.env.PORT || 4188);
+const LAN = process.argv.includes('--lan');
+const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.jpg': 'image/jpeg', '.png': 'image/png', '.svg': 'image/svg+xml', '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.vtt': 'text/vtt; charset=utf-8', '.m3u8': 'application/vnd.apple.mpegurl', '.ts': 'video/mp2t', '.ttf': 'font/ttf', '.woff2': 'font/woff2' };
+await fs.mkdir(path.dirname(DATA), { recursive: true });
+await fs.mkdir(MEDIA, { recursive: true });
+let db;
+try { db = JSON.parse(await fs.readFile(DATA, 'utf8')); }
+catch (error) { if (error.code !== 'ENOENT') throw new Error('Cannot read data/library.json. Restore or repair the file before starting.'); db = { items: DEMOS, feeds: [] }; }
+db.sources ??= [{ id: 'bingebang', name: 'BingeBang', enabled: true, lastSync: null, error: '', count: 0 }];
+db.hiddenItems ??= [];
+let writes = Promise.resolve();
+function save() { const json = JSON.stringify(db, null, 2); writes = writes.then(async () => { await fs.writeFile(DATA + '.tmp', json); await fs.rename(DATA + '.tmp', DATA); }); return writes; }
+await save();
+function json(res, status, data) { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(data)); }
+function fail(message, status = 400) { return Object.assign(new Error(message), { status }); }
+async function body(req, limit = 2 * 1024 * 1024) {
+  const parts = []; let size = 0;
+  for await (const part of req) { size += part.length; if (size > limit) throw fail('Request is too large.', 413); parts.push(part); }
+  try { return JSON.parse(Buffer.concat(parts)); } catch { throw fail('Invalid JSON.'); }
+}
+const addresses = Object.values(os.networkInterfaces()).flat().filter(n => n && n.family === 'IPv4' && !n.internal).map(n => n.address);
+const hosts = new Set(['localhost', '127.0.0.1', '[::1]', os.hostname(), ...addresses]);
+function trusted(req) {
+  const host = new URL('http://' + req.headers.host).hostname;
+  if (!hosts.has(host)) throw fail('Unrecognized host.', 403);
+  if (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host) throw fail('Cross-origin changes are disabled.', 403);
+  if (req.headers['sec-fetch-site'] === 'cross-site') throw fail('Cross-site request blocked.', 403);
+}
+async function serveFile(req, res, base, relative) {
+  let file;
+  try { file = await fs.realpath(path.resolve(base, relative)); } catch { throw fail('File not found.', 404); }
+  if (!file.startsWith(path.resolve(base) + path.sep)) throw fail('File not found.', 404);
+  const stat = await fs.stat(file);
+  if (!stat.isFile()) throw fail('File not found.', 404);
+  const ext = path.extname(file).toLowerCase();
+  if (ext === '.srt') { res.writeHead(200, { 'Content-Type': mime['.vtt'] }); res.end(toVtt(await fs.readFile(file, 'utf8'))); return; }
+  let range;
+  try { range = byteRange(req.headers.range, stat.size); } catch { res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` }); res.end(); return; }
+  const headers = { 'Content-Type': mime[ext] || 'application/octet-stream', 'Accept-Ranges': 'bytes', 'Content-Length': range ? range.end - range.start + 1 : stat.size, 'Cache-Control': 'no-cache' };
+  if (range) headers['Content-Range'] = `bytes ${range.start}-${range.end}/${stat.size}`;
+  res.writeHead(range ? 206 : 200, headers);
+  if (req.method === 'HEAD') return res.end();
+  await pipeline(createReadStream(file, range || undefined), res);
+}
+let syncing;
+async function syncFeeds() {
+  if (syncing) return syncing;
+  syncing = (async () => {
+    const reports = [];
+    for (const feed of db.feeds) {
+      try {
+        const response = await fetch(feed.url, { signal: AbortSignal.timeout(20000), headers: { Accept: 'application/json' } });
+        if (!response.ok) throw new Error(`Feed returned HTTP ${response.status}.`);
+        const reader = response.body.getReader(); let length = 0; const chunks = [];
+        while (true) { const { done, value } = await reader.read(); if (done) break; length += value.length; if (length > 2 * 1024 * 1024) { await reader.cancel(); throw new Error('Feed exceeds 2 MB.'); } chunks.push(Buffer.from(value)); }
+        const raw = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const entries = Array.isArray(raw) ? raw : raw.items;
+        if (!Array.isArray(entries)) throw new Error('Feed must contain an items array.');
+        if (entries.length > 2000) throw new Error('Feed exceeds 2,000 entries.');
+        const items = entries.map(entry => normalizeItem(entry, feed.id));
+        if (!db.feeds.some(f => f.id === feed.id)) continue;
+        const existing = new Map(db.items.map(i => [i.id, i]));
+        for (const item of items) { item.addedAt = existing.get(item.id)?.addedAt || item.addedAt; existing.set(item.id, item); }
+        db.items = [...existing.values()];
+        feed.lastSync = new Date().toISOString(); feed.error = ''; feed.count = items.length;
+        reports.push({ name: feed.name, count: items.length });
+      } catch (error) { feed.error = error.message; reports.push({ name: feed.name, error: error.message }); }
+    }
+    await save(); return reports;
+  })();
+  try { return await syncing; } finally { syncing = null; }
+}
+const catalogueBrowser=createCatalogueBrowser();
+const catalogueItems=new Map();
+let sourceSync;
+async function syncSources() {
+  if(process.env.NOVAFIX_DISABLE_SOURCE_SYNC==='1')return [];
+  if (sourceSync) return sourceSync;
+  sourceSync = (async () => {
+    const reports=[];
+    for (const source of db.sources.filter(s=>s.enabled)) {
+      try {
+        const entries=await scrapeCatalogue();
+        const items=entries.map(i=>normalizeItem(i,'scrape:'+source.id)).filter(i=>!db.hiddenItems.includes(i.id));
+        const existing=new Map(db.items.map(i=>[i.id,i]));
+        for(const item of items){const previous=existing.get(item.id);item.addedAt=previous?.addedAt || item.addedAt;item.subtitles=previous?.subtitles || item.subtitles;existing.set(item.id,item);}
+        const freshIds=new Set(items.map(i=>i.id));db.items=[...items,...existing.values()].filter((i,index,all)=>index<items.length || !freshIds.has(i.id));source.lastSync=new Date().toISOString();source.error='';source.count=items.length;reports.push({name:source.name,count:items.length});
+      } catch(error){source.error=error.message;reports.push({name:source.name,error:error.message});}
+    }
+    await save();return reports;
+  })();
+  try{return await sourceSync;}finally{sourceSync=null;}
+}
+const server = http.createServer(async (req, res) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' https: http: data:; media-src 'self' https: http: blob:; connect-src 'self' https: http:; style-src 'self'; script-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+  try {
+    trusted(req);
+    const u = new URL(req.url, 'http://' + req.headers.host);
+    const pathname = decodeURIComponent(u.pathname);
+    if(req.method==='GET' && ['/api/catalogue/movies','/api/catalogue/series'].includes(pathname)){
+      if(u.searchParams.get('refresh')==='1')catalogueBrowser.clear();
+      const result=await catalogueBrowser.page({...Object.fromEntries(u.searchParams),type:pathname.endsWith('/series')?'tv':'movie'});
+      const items=result.items.map(i=>normalizeItem(i,'scrape:bingebang'));
+      for(const item of items){catalogueItems.delete(item.id);catalogueItems.set(item.id,item);}
+      while(catalogueItems.size>20000)catalogueItems.delete(catalogueItems.keys().next().value);
+      return json(res,200,{...result,items});
+    }
+    if(req.method==='GET' && /^\/api\/series\/[^/]+(?:\/season\/\d+)?$/.test(pathname)){
+      const parts=pathname.split('/'),item=db.items.find(i=>i.id===parts[3]);
+      if(!item || item.type!=='series' || !contentAllowed(item))throw fail('Series not found.',404);
+      if(parts[4]==='season'){
+        const items=(await getSeriesEpisodes(item,Number(parts[5]))).map(e=>normalizeItem(e,'scrape:bingebang')).filter(contentAllowed);
+        for(const episode of items)catalogueItems.set(episode.id,episode);
+        return json(res,200,{items});
+      }
+      return json(res,200,await getSeriesDetails(item));
+    }
+    if(req.method==='POST' && pathname==='/api/catalogue/save'){
+      const {id}=await body(req);const existing=db.items.find(i=>i.id===id);
+      const item=existing || catalogueItems.get(id);
+      if(item && !contentAllowed(item))throw fail('This title is hidden by your catalogue preferences.',403);
+      if(!item)throw fail('This catalogue page expired. Refresh it and try again.',410);
+      if(!existing)db.items.push(item);
+      db.hiddenItems=db.hiddenItems.filter(hidden=>hidden!==id);
+      await save();return json(res,200,item);
+    }
+    if (['GET','HEAD'].includes(req.method) && pathname.startsWith('/stream/')) return await serveStream(req,res,pathname);
+    if (req.method === 'POST' && /^\/api\/items\/[^/]+\/resolve$/.test(pathname)) {
+      const item=db.items.find(i=>i.id===pathname.split('/')[3]);if(!item)throw fail('Title not found.',404);
+      if(!contentAllowed(item))throw fail('This title is hidden by your catalogue preferences.',403);
+      if(item.type==='series')throw fail('Choose an episode from the series first.');
+      if(item.provider!=='bingebang')return json(res,200,{url:item.url,subtitles:item.subtitles});
+      const playback=await resolvePlayback(item);return json(res,200,createSession(playback,item));
+    }
+    if (req.method === 'POST' && /^\/api\/playback\/[a-f0-9]+\/subtitles$/.test(pathname)) {
+      const id=pathname.split('/')[3];const session=getSession(id);const {lang}=await body(req);
+      if(!['en','zh'].includes(lang))throw fail('Choose English or Chinese.');
+      return json(res,200,addSubtitle(id,await findSubtitle(session.playback,session.item,lang)));
+    }
+    if(req.method==='PATCH' && pathname==='/api/sources/bingebang'){
+      const {enabled}=await body(req);if(typeof enabled!=='boolean')throw fail('enabled must be true or false.');
+      db.sources.find(s=>s.id==='bingebang').enabled=enabled;await save();if(enabled)await syncSources();return json(res,200,{ok:true});
+    }
+    if (req.method === 'GET' && pathname === '/api/library') return json(res, 200, { items:db.items.filter(contentAllowed), feeds:db.feeds, sources:db.sources, sourceSyncing:!!sourceSync, lan: LAN, addresses, port: server.address().port });
+    if (req.method === 'POST' && pathname === '/api/items') { const item = normalizeItem(await body(req)); db.items = [item, ...db.items.filter(i => i.id !== item.id)]; await save(); return json(res, 201, item); }
+    if (req.method === 'DELETE' && pathname.startsWith('/api/items/')) { const id=pathname.split('/').pop();if(db.items.find(i=>i.id===id)?.provider)db.hiddenItems.push(id);db.items = db.items.filter(i => i.id !== id); await save(); return json(res, 200, { ok: true }); }
+    if (req.method === 'POST' && /^\/api\/items\/[^/]+\/subtitles$/.test(pathname)) {
+      const item = db.items.find(i => i.id === pathname.split('/')[3]);
+      if (!item) throw fail('Title not found.', 404);
+      const input = await body(req);
+      const validated = normalizeItem({ ...item, subtitles: [input] }, item.sourceId).subtitles[0];
+      if (!validated) throw fail('A valid English or Chinese subtitle track URL is required.');
+      item.subtitles = [...item.subtitles.filter(t => t.lang !== validated.lang), validated];
+      await save(); return json(res, 200, item);
+    }
+    if (req.method === 'POST' && pathname === '/api/feeds') {
+      const input = await body(req); const url = httpUrl(input.url);
+      if (!url) throw fail('Enter a valid HTTP(S) JSON feed URL.');
+      if (db.feeds.some(f => f.url === url)) throw fail('This feed is already connected.');
+      if (db.feeds.length >= 20) throw fail('Up to 20 feeds are supported.');
+      db.feeds.push({ id: randomUUID(), name: String(input.name || 'Catalogue feed').slice(0, 100), url, lastSync: null, error: '' });
+      await save(); const reports = await syncFeeds(); return json(res, 201, reports);
+    }
+    if (req.method === 'DELETE' && pathname.startsWith('/api/feeds/')) {
+      const id = pathname.split('/').pop(); db.feeds = db.feeds.filter(f => f.id !== id); db.items = db.items.filter(i => i.sourceId !== id); await save(); return json(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && pathname === '/api/sync') {catalogueBrowser.clear();return json(res, 200, [...await syncSources(),...await syncFeeds()]);}
+    if (req.method === 'POST' && pathname === '/api/upload') {
+      const name = path.basename(u.searchParams.get('name') || ''); const ext = path.extname(name).toLowerCase();
+      if (!['.mp4', '.m4v', '.mov', '.webm', '.vtt', '.srt'].includes(ext)) throw fail('Use MP4, M4V, MOV, WebM, VTT, or SRT files.');
+      const limit = ['.srt', '.vtt'].includes(ext) ? 5 * 1024 * 1024 : 8 * 1024 ** 3;
+      if (Number(req.headers['content-length'] || 0) > limit) throw fail('File exceeds the upload limit.', 413);
+      const fileName = randomUUID() + ext; const file = path.join(MEDIA, fileName); let size = 0;
+      try { await pipeline(req, new Transform({ transform(chunk, enc, cb) { size += chunk.length; cb(size > limit ? fail('File exceeds the upload limit.', 413) : null, chunk); } }), createWriteStream(file, { flags: 'wx' })); }
+      catch (error) { await fs.unlink(file).catch(() => {}); throw error; }
+      return json(res, 201, { url: '/media/' + fileName, name });
+    }
+    if (['GET', 'HEAD'].includes(req.method)) {
+      if (pathname.startsWith('/api/')) throw fail('Endpoint not found.', 404);
+      if (pathname.startsWith('/media/')) return await serveFile(req, res, MEDIA, pathname.slice(7));
+      return await serveFile(req, res, path.join(ROOT, 'public'), pathname === '/' ? 'index.html' : pathname.slice(1));
+    }
+    throw fail('Endpoint not found.', 404);
+  } catch (error) { if (!res.headersSent && !res.destroyed) json(res, error.status || 400, { error: error.message }); }
+});
+server.requestTimeout = 60 * 60 * 1000;
+server.listen(PORT, LAN ? '0.0.0.0' : '127.0.0.1', () => {
+  console.log(`NOVAFIX · http://localhost:${server.address().port}`);
+  if (LAN) for (const address of addresses) console.log(`TV / phone · http://${address}:${server.address().port}`);
+  else console.log('For TV access, use npm run start:lan on a trusted Wi-Fi network.');
+});
+server.on('error', error => { console.error(error.code === 'EADDRINUSE' ? `Port ${PORT} is busy. Try PORT=${PORT + 1} npm start` : error.message); process.exit(1); });
+const timer = setInterval(() => Promise.all([syncSources(),syncFeeds()]).catch(console.error), 15 * 60 * 1000); timer.unref();
+syncFeeds().catch(console.error);
+if(process.env.NOVAFIX_DISABLE_SOURCE_SYNC!=='1')syncSources().catch(console.error);
+for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { clearInterval(timer); server.close(() => process.exit(0)); });
