@@ -1,6 +1,17 @@
 {
-  "name": "novafix", "version": "1.0.0", "private": true,
+  "name": "novafix",
+  "version": "1.0.0",
+  "private": true,
   "description": "A personal cinema with native AirPlay and bilingual subtitles",
-  "type": "module", "engines": { "node": ">=22" },
-  "scripts": { "start": "node server.mjs", "dev": "node --watch server.mjs", "start:lan": "node server.mjs --lan", "test": "node --test" }
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node --watch server.mjs",
+    "start:lan": "node server.mjs --lan",
+    "test": "node --test",
+    "setup:ffmpeg": "node scripts/install-ffmpeg.mjs"
+  }
 }

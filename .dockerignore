@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+!.env.example
+.runtime
+node_modules
+data
+media
+downloads
+test
+work
+outputs
+*.log
+.DS_Store

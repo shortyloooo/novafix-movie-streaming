@@ -6,15 +6,18 @@ import os from 'node:os';
 import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
 import { randomUUID } from 'node:crypto';
+import { createDownloads } from './downloads.mjs';
 import { createCatalogueBrowser } from './catalogue.mjs';
 import { contentAllowed } from './policy.mjs';
 import { scrapeCatalogue, resolvePlayback, findSubtitle, getSeriesDetails, getSeriesEpisodes } from './sources.mjs';
-import { createSession, getSession, addSubtitle, serveStream } from './relay.mjs';
+import { createSession, getSession, addSubtitle, serveStream, packageCaptions, registerResource, readSubtitleTracks } from './relay.mjs';
 import { httpUrl, normalizeItem, toVtt, byteRange, DEMOS } from './lib.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
-const DATA = path.join(ROOT, 'data/library.json');
-const MEDIA = path.join(ROOT, 'media');
+const DATA = path.join(process.env.NOVAFIX_DATA_DIR || path.join(ROOT,'data'), 'library.json');
+const MEDIA = path.resolve(process.env.NOVAFIX_MEDIA_DIR || path.join(ROOT,'media'));
+const DOWNLOAD_DIR = path.resolve(process.env.NOVAFIX_DOWNLOAD_DIR || path.join(path.dirname(DATA),'downloads'));
+const downloads = createDownloads({directory:DOWNLOAD_DIR});
 const PORT = Number(process.env.PORT || 4188);
 const LAN = process.argv.includes('--lan');
 const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.jpg': 'image/jpeg', '.png': 'image/png', '.svg': 'image/svg+xml', '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.vtt': 'text/vtt; charset=utf-8', '.m3u8': 'application/vnd.apple.mpegurl', '.ts': 'video/mp2t', '.ttf': 'font/ttf', '.woff2': 'font/woff2' };
@@ -36,14 +39,18 @@ async function body(req, limit = 2 * 1024 * 1024) {
   try { return JSON.parse(Buffer.concat(parts)); } catch { throw fail('Invalid JSON.'); }
 }
 const addresses = Object.values(os.networkInterfaces()).flat().filter(n => n && n.family === 'IPv4' && !n.internal).map(n => n.address);
-const hosts = new Set(['localhost', '127.0.0.1', '[::1]', os.hostname(), ...addresses]);
+const publicUrl = process.env.NOVAFIX_PUBLIC_URL ? new URL(process.env.NOVAFIX_PUBLIC_URL) : null;
+if (publicUrl && (!['http:','https:'].includes(publicUrl.protocol) || publicUrl.username || publicUrl.password || publicUrl.pathname !== '/' || publicUrl.search || publicUrl.hash)) throw new Error('NOVAFIX_PUBLIC_URL must be an HTTP(S) origin without a path, e.g. http://192.168.1.50:4188');
+const extraHosts = (process.env.NOVAFIX_ALLOWED_HOSTS || '').split(',').map(h=>h.trim()).filter(Boolean);
+const hosts = new Set(['localhost', '127.0.0.1', '[::1]', os.hostname(), ...addresses, ...extraHosts, ...(publicUrl ? [publicUrl.hostname] : [])]);
 function trusted(req) {
   const host = new URL('http://' + req.headers.host).hostname;
   if (!hosts.has(host)) throw fail('Unrecognized host.', 403);
-  if (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host) throw fail('Cross-origin changes are disabled.', 403);
+  if (req.headers.origin && !['http://' + req.headers.host, ...(publicUrl?.host===req.headers.host ? [publicUrl.origin] : [])].includes(req.headers.origin)) throw fail('Cross-origin changes are disabled.', 403);
   if (req.headers['sec-fetch-site'] === 'cross-site') throw fail('Cross-site request blocked.', 403);
 }
 async function serveFile(req, res, base, relative) {
+  base = await fs.realpath(base);
   let file;
   try { file = await fs.realpath(path.resolve(base, relative)); } catch { throw fail('File not found.', 404); }
   if (!file.startsWith(path.resolve(base) + path.sep)) throw fail('File not found.', 404);
@@ -58,6 +65,13 @@ async function serveFile(req, res, base, relative) {
   res.writeHead(range ? 206 : 200, headers);
   if (req.method === 'HEAD') return res.end();
   await pipeline(createReadStream(file, range || undefined), res);
+}
+async function readLocalSubtitle(value) {
+  if (!/^\/(?:media|subtitles)\/[\w.-]+$/.test(value)) throw fail('Subtitle file not found.',404);
+  const base = await fs.realpath(value.startsWith('/media/') ? MEDIA : path.join(ROOT,'public/subtitles'));
+  const file = await fs.realpath(path.join(base,path.basename(value)));
+  if (!file.startsWith(base+path.sep) || (await fs.stat(file)).size > 5*1024*1024) throw fail('Subtitle file is missing or exceeds 5 MB.');
+  return toVtt(await fs.readFile(file,'utf8'));
 }
 let syncing;
 async function syncFeeds() {
@@ -116,6 +130,15 @@ const server = http.createServer(async (req, res) => {
     trusted(req);
     const u = new URL(req.url, 'http://' + req.headers.host);
     const pathname = decodeURIComponent(u.pathname);
+    if (req.method==='GET' && pathname==='/api/health') return json(res,200,{ok:true});
+    if (req.method==='GET' && pathname==='/api/downloads') return json(res,200,{items:await downloads.list()});
+    if (req.method==='GET' && /^\/api\/downloads\/[a-f0-9]{48}$/.test(pathname)) return json(res,200,await downloads.get(pathname.split('/')[3]));
+    if (req.method==='DELETE' && /^\/api\/downloads\/[a-f0-9]{48}$/.test(pathname)) return json(res,200,await downloads.cancel(pathname.split('/')[3]));
+    if (['GET','HEAD'].includes(req.method) && /^\/downloads\/[a-f0-9]{48}\/[^/]+$/.test(pathname)) {
+      const file=await downloads.file(pathname.split('/')[2]);
+      res.setHeader('Content-Disposition',(u.searchParams.get('play')==='1'?'inline':'attachment')+"; filename=\"Novafix.mp4\"; filename*=UTF-8''"+encodeURIComponent(file.filename));
+      return await serveFile(req,res,path.dirname(file.file),path.basename(file.file));
+    }
     if(req.method==='GET' && ['/api/catalogue/movies','/api/catalogue/series'].includes(pathname)){
       if(u.searchParams.get('refresh')==='1')catalogueBrowser.clear();
       const result=await catalogueBrowser.page({...Object.fromEntries(u.searchParams),type:pathname.endsWith('/series')?'tv':'movie'});
@@ -143,13 +166,31 @@ const server = http.createServer(async (req, res) => {
       db.hiddenItems=db.hiddenItems.filter(hidden=>hidden!==id);
       await save();return json(res,200,item);
     }
-    if (['GET','HEAD'].includes(req.method) && pathname.startsWith('/stream/')) return await serveStream(req,res,pathname);
+    if (['GET','HEAD'].includes(req.method) && pathname.startsWith('/stream/')) {
+      const [, ,id,key]=pathname.split('/'),resource=getSession(id).resources.get(key);
+      if(resource?.kind==='local') return await serveFile(req,res,MEDIA,resource.url.slice(7));
+      return await serveStream(req,res,pathname);
+    }
     if (req.method === 'POST' && /^\/api\/items\/[^/]+\/resolve$/.test(pathname)) {
       const item=db.items.find(i=>i.id===pathname.split('/')[3]);if(!item)throw fail('Title not found.',404);
       if(!contentAllowed(item))throw fail('This title is hidden by your catalogue preferences.',403);
       if(item.type==='series')throw fail('Choose an episode from the series first.');
-      if(item.provider!=='bingebang')return json(res,200,{url:item.url,subtitles:item.subtitles});
+      if(item.provider!=='bingebang')return json(res,200,createSession({url:item.url,type:/\.m3u8(?:[?#]|$)/i.test(item.url)?'hls':'file',subtitles:item.subtitles},item));
       const playback=await resolvePlayback(item);return json(res,200,createSession(playback,item));
+    }
+    if (req.method==='POST' && /^\/api\/playback\/[a-f0-9]{48}\/captions$/.test(pathname)) {
+      const id=pathname.split('/')[3],session=getSession(id),{selection}=await body(req);
+      const item=db.items.find(i=>i.id===session.item.id)||session.item;
+      return json(res,200,await packageCaptions(id,selection,{subtitles:item.subtitles,readLocal:readLocalSubtitle}));
+    }
+    if (req.method==='POST' && /^\/api\/playback\/[a-f0-9]{48}\/download$/.test(pathname)) {
+      const session=getSession(pathname.split('/')[3]),options=await body(req);
+      const item=db.items.find(i=>i.id===session.item.id)||session.item;
+      const inputUrl=registerResource(session,session.playback.url,session.playback.url.startsWith('/media/')?'local':session.playback.type==='hls'?'playlist':'media');
+      const loaded=options.subtitles===false&&!options.burn ? {tracks:[],failures:[]} : await readSubtitleTracks(session.id,{subtitles:item.subtitles,readLocal:readLocalSubtitle});
+      if(loaded.failures.length)throw fail(loaded.failures.join(' ')+' Fix the subtitle file or choose video and audio only.');
+      const subtitleTracks=loaded.tracks;
+      return json(res,202,await downloads.start({item,input:'http://127.0.0.1:'+server.address().port+inputUrl,hls:session.playback.type==='hls',duration:Math.min(86400,Math.max(0,Number(options.duration)||0)),subtitleTracks,burn:options.burn||''}));
     }
     if (req.method === 'POST' && /^\/api\/playback\/[a-f0-9]+\/subtitles$/.test(pathname)) {
       const id=pathname.split('/')[3];const session=getSession(id);const {lang}=await body(req);
@@ -160,7 +201,7 @@ const server = http.createServer(async (req, res) => {
       const {enabled}=await body(req);if(typeof enabled!=='boolean')throw fail('enabled must be true or false.');
       db.sources.find(s=>s.id==='bingebang').enabled=enabled;await save();if(enabled)await syncSources();return json(res,200,{ok:true});
     }
-    if (req.method === 'GET' && pathname === '/api/library') return json(res, 200, { items:db.items.filter(contentAllowed), feeds:db.feeds, sources:db.sources, sourceSyncing:!!sourceSync, lan: LAN, addresses, port: server.address().port });
+    if (req.method === 'GET' && pathname === '/api/library') return json(res, 200, { items:db.items.filter(contentAllowed), feeds:db.feeds, sources:db.sources, sourceSyncing:!!sourceSync, lan: LAN, addresses, publicUrl:publicUrl?.origin||'', port: server.address().port });
     if (req.method === 'POST' && pathname === '/api/items') { const item = normalizeItem(await body(req)); db.items = [item, ...db.items.filter(i => i.id !== item.id)]; await save(); return json(res, 201, item); }
     if (req.method === 'DELETE' && pathname.startsWith('/api/items/')) { const id=pathname.split('/').pop();if(db.items.find(i=>i.id===id)?.provider)db.hiddenItems.push(id);db.items = db.items.filter(i => i.id !== id); await save(); return json(res, 200, { ok: true }); }
     if (req.method === 'POST' && /^\/api\/items\/[^/]+\/subtitles$/.test(pathname)) {
@@ -205,11 +246,13 @@ const server = http.createServer(async (req, res) => {
 server.requestTimeout = 60 * 60 * 1000;
 server.listen(PORT, LAN ? '0.0.0.0' : '127.0.0.1', () => {
   console.log(`NOVAFIX · http://localhost:${server.address().port}`);
-  if (LAN) for (const address of addresses) console.log(`TV / phone · http://${address}:${server.address().port}`);
-  else console.log('For TV access, use npm run start:lan on a trusted Wi-Fi network.');
+  if (publicUrl) console.log(`Homelab · ${publicUrl.origin}`);
+  if (LAN && !publicUrl) for (const address of addresses) console.log(`TV / phone · http://${address}:${server.address().port}`);
+  else if(!LAN) console.log('For TV access, use npm run start:lan on a trusted Wi-Fi network.');
 });
 server.on('error', error => { console.error(error.code === 'EADDRINUSE' ? `Port ${PORT} is busy. Try PORT=${PORT + 1} npm start` : error.message); process.exit(1); });
-const timer = setInterval(() => Promise.all([syncSources(),syncFeeds()]).catch(console.error), 15 * 60 * 1000); timer.unref();
+const timer = setInterval(() => Promise.all([syncSources(),syncFeeds(),downloads.cleanup()]).catch(console.error), 15 * 60 * 1000); timer.unref();
+downloads.cleanup().catch(console.error);
 syncFeeds().catch(console.error);
 if(process.env.NOVAFIX_DISABLE_SOURCE_SYNC!=='1')syncSources().catch(console.error);
-for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { clearInterval(timer); server.close(() => process.exit(0)); });
+for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { clearInterval(timer); downloads.close(); server.close(() => process.exit(0)); const forced=setTimeout(()=>process.exit(0),10000); forced.unref(); });

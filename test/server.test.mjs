@@ -11,14 +11,18 @@ test('library, uploads, ranges, subtitles, catalogue sync, and disk persistence'
  const dir=await mkdtemp(path.join(tmpdir(),'novafix-test-'));
  let child,feedServer;
  t.after(async()=>{if(child && child.exitCode===null){child.kill();await once(child,'exit');}if(feedServer)await new Promise(r=>feedServer.close(r));await rm(dir,{recursive:true,force:true});});
- for(const name of ['server.mjs','lib.mjs','sources.mjs','relay.mjs','catalogue.mjs','policy.mjs'])await cp(new URL('../'+name,import.meta.url),path.join(dir,name));
+ for(const name of ['server.mjs','lib.mjs','sources.mjs','relay.mjs','catalogue.mjs','policy.mjs','captions.mjs','downloads.mjs'])await cp(new URL('../'+name,import.meta.url),path.join(dir,name));
  await mkdir(path.join(dir,'public'));await writeFile(path.join(dir,'public/index.html'),'<h1>Test</h1>');
- child=spawn(process.execPath,['server.mjs'],{cwd:dir,env:{...process.env,PORT:'0',NOVAFIX_DISABLE_SOURCE_SYNC:'1'},stdio:['ignore','pipe','pipe']});
+ child=spawn(process.execPath,['server.mjs'],{cwd:dir,env:{...process.env,PORT:'0',NOVAFIX_DISABLE_SOURCE_SYNC:'1',NOVAFIX_PUBLIC_URL:'https://cinema.home.example'},stdio:['ignore','pipe','pipe']});
  let output=''; child.stderr.on('data',d=>output+=d); const port=await new Promise((resolve,reject)=>{child.stdout.on('data',d=>{output+=d;const m=/localhost:(\d+)/.exec(output);if(m)resolve(Number(m[1]));});child.on('exit',code=>reject(new Error('Server exited '+code+': '+output)));setTimeout(()=>reject(new Error('Server startup timeout')),5000).unref();});
  const base='http://127.0.0.1:'+port;
  const request=async(url,method='GET',body)=>{const r=await fetch(base+url,{method,body:body===undefined?undefined:JSON.stringify(body),headers:body===undefined?{}:{'Content-Type':'application/json'}});return {status:r.status,data:await r.json()};};
  assert.equal((await request('/api/library')).data.items.length,4);
  assert.equal((await fetch(base+'/')).status,200);
+ assert.equal((await request('/api/health')).status,200);
+ assert.deepEqual((await request('/api/downloads')).data.items,[]);
+ const proxyStatus=await new Promise((resolve,reject)=>{const req=http.get(base+'/api/library',{headers:{Host:'cinema.home.example',Origin:'https://cinema.home.example'}},res=>{res.resume();resolve(res.statusCode);});req.on('error',reject);});assert.equal(proxyStatus,200);
+
  const cross=await fetch(base+'/api/items',{method:'POST',headers:{Origin:'https://attacker.example'},body:'{}'});assert.equal(cross.status,403);
  const badHostStatus=await new Promise((resolve,reject)=>{const req=http.get(base+'/api/library',{headers:{Host:'attacker.example'}},res=>{res.resume();resolve(res.statusCode);});req.on('error',reject);});assert.equal(badHostStatus,403);
  const upload=await fetch(base+'/api/upload?name=test.mp4',{method:'POST',body:'0123456789'});assert.equal(upload.status,201);const {url}=await upload.json();
@@ -28,6 +32,9 @@ test('library, uploads, ranges, subtitles, catalogue sync, and disk persistence'
  const item=await request('/api/items','POST',{title:'My film',url,genre:'Fantasy'});assert.equal(item.status,201);
  const sub=await fetch(base+'/api/upload?name=zh.srt',{method:'POST',body:'1\n00:00:01,000 --> 00:00:02,000\n你好\n'});const subUrl=(await sub.json()).url;
  const subtitle=await request('/api/items/'+item.data.id+'/subtitles','POST',{lang:'zh',url:subUrl});assert.equal(subtitle.data.subtitles[0].lang,'zh');assert.match(await (await fetch(base+subUrl)).text(),/WEBVTT\n\n1\n00:00:01\.000/);
+ const resolved=await request('/api/items/'+item.data.id+'/resolve','POST');assert.equal(resolved.data.type,'file');assert.ok(resolved.data.session);
+ const local=await fetch(base+resolved.data.url,{headers:{Range:'bytes=1-2'}});assert.equal(local.status,206);assert.equal(await local.text(),'12');
+ assert.equal((await request('/api/playback/'+resolved.data.session+'/captions','POST',{selection:'zh'})).status,400);
  const invalid=await fetch(base+'/api/upload?name=bad.html',{method:'POST',body:'hi'});assert.equal(invalid.status,400);
  await writeFile(path.join(dir,'secret'),'private');
  assert.equal((await fetch(base+'/media/%2e%2e%2fsecret')).status,404);

@@ -1,6 +1,10 @@
 node_modules/
-data/library.json
-data/library.json.tmp
-media/*
-!media/.gitkeep
+.runtime/
+.env
+.env.*
+!.env.example
+data/
+media/
+downloads/
+*.log
 .DS_Store

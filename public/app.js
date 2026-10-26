@@ -8,6 +8,8 @@ let library = { items: [], feeds: [], sources: [] }, view = 'home', filter = 'al
 let saved = new Set(read('list', [])), history = read('history', {}), preference = read('language', 'en');
 let toastTimer, lastSaved = 0, captionEpoch = 0, visibleLimit=24, hls=null, playbackSession=null, activePlaybackType='', startupRetries=0;
 const video = $('#video');
+let captionsInHls=false,captionPreparation=0,captionReadySelection=null,downloadJob=null,downloadTimer=null;
+video.textTracks.addEventListener('addtrack',()=>setTimeout(setSubtitleMode,0));
 let catalogue={key:'',page:1,items:[],total:0,totalPages:0,loading:false,error:''};
 let catalogueEpoch=0, catalogueTimer, catalogueAbort, playIntent=0, seriesEpoch=0, activeSeries=null, seriesEpisodes=[];
 const catalogueSaves=new Map();
@@ -155,22 +157,51 @@ function saveProgress() {
 function updatePlayerList() { $('#playerWatchlist').textContent = saved.has(current.id) ? '✓ Saved to my list' : '+ Save to my list'; }
 function subtitlesForCurrent(selected = preference) {
   const tracks = current.subtitles;
-  $('#subtitleSelect').innerHTML = '<option value="off">Subtitles off</option>' + tracks.map((t,i) => `<option value="${i}">${esc(t.label)}</option>`).join('') + (tracks.some(t => t.lang === 'en') && tracks.some(t => t.lang.startsWith('zh')) ? '<option value="dual">English + 中文</option>' : '');
+  $('#subtitleSelect').innerHTML = '<option value="off">Subtitles off</option>' + tracks.map((t,i) => `<option value="${i}">${esc(t.label)}</option>`).join('') + ((!captionsInHls||activePlaybackType==='hls') && tracks.some(t => t.lang === 'en') && tracks.some(t => t.lang.startsWith('zh')) ? '<option value="dual">English + 中文</option>' : '');
   let index = tracks.findIndex(t => t.lang.startsWith(selected));
   if (selected === 'dual' && $('#subtitleSelect option[value="dual"]')) $('#subtitleSelect').value = 'dual';
   else $('#subtitleSelect').value = index >= 0 ? String(index) : 'off';
   setSubtitleMode();
 }
+function chosenLanguage(){const choice=$('#subtitleSelect').value;return ['off','dual'].includes(choice)?choice:current?.subtitles[Number(choice)]?.lang||'off';}
+function trackLanguage(t){return ({eng:'en',zho:'zh',chi:'zh'})[t.language]||t.language;}
 function setSubtitleMode() {
-  const choice = $('#subtitleSelect').value;
-  [...video.textTracks].forEach((t, i) => t.mode = choice === 'dual' ? (t.language === 'en' || t.language.startsWith('zh') ? 'hidden' : 'disabled') : (String(i) === choice ? 'showing' : 'disabled'));
-  $('#dualCaptions').replaceChildren();
-  if (choice === 'dual') $('#playerNote').textContent = 'Dual subtitles appear on this screen. Use Screen Mirroring to show both languages on your TV; native AirPlay may only carry one track.';
-  else if ($('#playerNote').textContent.startsWith('Dual subtitles')) $('#playerNote').textContent = '';
-  drawDual();
+ if(!current)return;
+ const choice=chosenLanguage();
+ const sidecars=new Set($$('track',video).map(el=>el.track)),tracks=[...video.textTracks],native=tracks.filter(t=>!sidecars.has(t));
+ const matches=t=>{const lang=trackLanguage(t);return choice==='dual'?lang==='mul':choice!=='off'&&(lang===choice||choice==='zh'&&lang.startsWith('zh'));};
+ const inStream=captionsInHls&&native.find(matches);
+ tracks.forEach(t=>{const lang=trackLanguage(t);t.mode=inStream?(t===inStream?'showing':'disabled'):choice==='dual'&&sidecars.has(t)&&(lang==='en'||lang.startsWith('zh'))?'hidden':sidecars.has(t)&&matches(t)?'showing':'disabled';});
+ if(hls&&captionsInHls){hls.subtitleTrack=choice==='off'?-1:hls.subtitleTracks.findIndex(t=>t.lang===(choice==='dual'?'mul':choice));hls.subtitleDisplay=choice!=='off';}
+ $('#dualCaptions').replaceChildren();drawDual();
+}
+function mountPlayback(url,{time=0,paused=false}={}) {
+ if(hls){hls.destroy();hls=null;}
+ const epoch=captionEpoch;
+ video.addEventListener('loadedmetadata',()=>{if(epoch!==captionEpoch)return;if(time>0&&time<video.duration)video.currentTime=time;setSubtitleMode();if(!paused)video.play().catch(()=>{});},{once:true});
+ if(activePlaybackType==='hls'&&!video.canPlayType('application/vnd.apple.mpegurl')){
+  if(!window.Hls?.isSupported())throw new Error('Use Safari for this stream and AirPlay.');
+  hls=new window.Hls({enableWorker:true,maxBufferLength:30});hls.loadSource(url);hls.attachMedia(video);
+  hls.on(window.Hls.Events.SUBTITLE_TRACKS_UPDATED,setSubtitleMode);
+  hls.on(window.Hls.Events.ERROR,(_,data)=>{if(data.fatal)$('#playerNote').textContent='The source stopped responding. Reopen this title to refresh its stream.';});
+ }else video.src=url;
+}
+async function prepareTVSubtitles({initial=false,force=false}={}) {
+ if(!current||!playbackSession||activePlaybackType!=='hls'||!current.subtitles.length)return false;
+ const selection=chosenLanguage(),session=playbackSession,epoch=++captionPreparation,id=current.id;
+ if(!force&&captionsInHls&&captionReadySelection===selection)return true;
+ $('#tvCaptionStatus').textContent='Preparing subtitles for TV…';
+ try{
+  const prepared=await api('/api/playback/'+session+'/captions',{method:'POST',body:JSON.stringify({selection})});
+  if(epoch!==captionPreparation||playbackSession!==session||current?.id!==id)return false;
+  const time=initial?(history[id]?.time||0):video.currentTime,paused=initial?false:video.paused;
+  captionsInHls=true;captionReadySelection=selection;mountPlayback(prepared.url,{time,paused});attachTracks(selection);setSubtitleMode();
+  $('#tvCaptionStatus').textContent=selection==='off'?'TV subtitle tracks ready · captions off':'TV subtitles ready · '+(selection==='dual'?'English + 中文':selection==='en'?'English':'中文');
+  return true;
+ }catch(error){if(epoch===captionPreparation)$('#tvCaptionStatus').textContent='TV subtitles: '+error.message;return false;}
 }
 function drawDual() {
-  if ($('#subtitleSelect').value !== 'dual') return;
+  if ($('#subtitleSelect').value !== 'dual' || [...video.textTracks].some(t=>trackLanguage(t)==='mul'&&t.mode==='showing')) return;
   const content = [];
   for (const track of [...video.textTracks].filter(t => t.mode === 'hidden')) {
     const text = [...(track.activeCues || [])].map(cue => cue.text.replace(/<[^>]*>/g, '')).join('\n');
@@ -178,15 +209,15 @@ function drawDual() {
   }
   $('#dualCaptions').replaceChildren(...content);
 }
-function attachTracks() {
+function attachTracks(selected=preference) {
   $$('track', video).forEach(t => t.remove());
-  for (const t of current.subtitles) {
+  for (const t of current.subtitles.filter(t=>t.url)) {
     const track = document.createElement('track'); track.kind = 'subtitles'; track.srclang = t.lang; track.label = t.label; track.src = t.url;
     track.addEventListener('load', () => { setSubtitleMode(); track.track.addEventListener('cuechange', drawDual); });
     track.addEventListener('error', () => { $('#playerNote').textContent = `Couldn’t load ${t.label} subtitles. Remote tracks need WebVTT format and CORS support. You can upload an SRT or VTT file instead.`; });
     video.append(track);
   }
-  subtitlesForCurrent();
+  subtitlesForCurrent(selected);
 }
 function renderPlayerEpisodes(item){
   const episodes=item.series?[...new Map([...library.items,...seriesEpisodes].filter(i=>i.type==='episode'&&i.series===item.series).map(i=>[i.id,i])).values()].sort((a,b)=>a.season-b.season||a.episode-b.episode):[];
@@ -196,7 +227,7 @@ async function play(id) {
   const intent=++playIntent;let item=itemById(id);if(!item)return;
   try{item=await ensureLibraryItem(id);}catch(error){toast(error.message);return;}if(intent!==playIntent)return;
   if(item.type==='series'){showSeries(item);return;}if($('#seriesDialog').open)close('seriesDialog');
-  saveProgress();video.pause();if(hls){hls.destroy();hls=null;}video.removeAttribute('src');video.load();current={...item,subtitles:[...item.subtitles]};const captured=++captionEpoch;playbackSession=null;
+  saveProgress();video.pause();if(hls){hls.destroy();hls=null;}video.removeAttribute('src');video.load();current={...item,subtitles:[...item.subtitles]};const captured=++captionEpoch;playbackSession=null;captionsInHls=false;captionReadySelection=null;captionPreparation++;$('#tvCaptionStatus').textContent='';$('#downloadButton').disabled=true;
   $('#playerTitle').textContent=item.type==='episode'?`${item.series ? item.series+' · ' : ''}S${item.season} E${item.episode} — ${item.title}`:item.title;
   $('#playerDescription').textContent=item.description;$('#playerCredit').textContent=item.provider?'Open title on BingeBang ↗':item.credit;$('#playerCredit').href=item.sourcePage || item.creditUrl || '#';$('#playerCredit').hidden=!item.provider&&!item.credit;
   $('#playerNote').textContent=item.provider?'Finding a working stream on BingeBang…':'';$('#findSubtitles').hidden=!item.provider;
@@ -207,19 +238,17 @@ async function play(id) {
     if(parent)api('/api/series/'+parent.id+'/season/'+item.season).then(data=>{if(current?.id===id){seriesEpisodes=data.items;renderPlayerEpisodes(current);}}).catch(()=>{});
   }
   try{
-    const playback=item.provider?await api('/api/items/'+id+'/resolve',{method:'POST'}):{url:item.url,subtitles:[]};
+    const playback=await api('/api/items/'+id+'/resolve',{method:'POST'});
     if(captured!==captionEpoch || !current)return;
     playbackSession=playback.session || null;activePlaybackType=playback.type || (/\.m3u8(?:[?#]|$)/i.test(playback.url)?'hls':'');
     current.subtitles=[...current.subtitles,...(playback.subtitles || []).filter(t=>!current.subtitles.some(s=>s.lang===t.lang))];
-    video.removeAttribute('crossorigin');if(current.subtitles.some(t=>/^https?:/.test(t.url)))video.crossOrigin='anonymous';
-    const useHls=activePlaybackType==='hls' && !video.canPlayType('application/vnd.apple.mpegurl');
-    video.addEventListener('loadedmetadata',()=>{if(captured!==captionEpoch)return;const h=history[id];if(h?.time>5&&h.time<video.duration-15)video.currentTime=h.time;setSubtitleMode();},{once:true});
-    if(useHls && window.Hls?.isSupported()){
-      hls=new window.Hls({enableWorker:true,maxBufferLength:30});hls.loadSource(playback.url);hls.attachMedia(video);
-      hls.on(window.Hls.Events.ERROR,(_,data)=>{if(data.fatal)$('#playerNote').textContent='The upstream stream stopped responding. Reopen this title to get a fresh link, or open its source page.';});
-    }else if(useHls)throw new Error('This browser cannot play HLS. Use Safari for HLS and AirPlay.');
-    else video.src=playback.url;
-    attachTracks();$('#playerNote').textContent=item.provider?`Source: BingeBang · Server: ${playback.server || 'Auto'}. Subtitle tracks are ${current.subtitles.length?'available in the menu':'not supplied by this server; use Find EN / 中文 or upload a file'}.`:'';
+    video.crossOrigin='anonymous';
+    attachTracks();
+    const prepared=await prepareTVSubtitles({initial:true});if(captured!==captionEpoch)return;
+    if(!prepared)mountPlayback(playback.url,{time:history[id]?.time||0});
+    $('#downloadButton').disabled=false;
+    if(activePlaybackType!=='hls')$('#tvCaptionStatus').textContent='For TV captions with this file, use TV-safe copy below.';
+    $('#playerNote').textContent=item.provider?`Source: BingeBang · Server: ${playback.server||'Auto'}. ${current.subtitles.length?'Choose subtitles before AirPlay.':'Use Find EN / 中文 or upload a subtitle file, then choose your language before AirPlay.'}`:'';
     try{await video.play();}catch(error){if(error.name==='NotAllowedError')$('#playerNote').textContent+=' Press play to start.';}
   }catch(error){if(captured===captionEpoch)$('#playerNote').textContent=error.message+' You can open the source page below.';}
 }
@@ -228,11 +257,12 @@ video.addEventListener('pause', saveProgress);
 video.addEventListener('ended', () => { saveProgress(); render(); });
 video.addEventListener('error', () => { if(current && video.error && video.error.code !== 1) $('#playerNote').textContent = 'This video couldn’t be played. Check the source link and connection. H.264 MP4 works best with Safari and AirPlay; HLS needs Safari. A protected webpage or expired link cannot be played directly.'; });
 video.addEventListener('webkitcurrentplaybacktargetiswirelesschanged', () => { $('#airplayButton span').textContent = video.webkitCurrentPlaybackTargetIsWireless ? 'Playing on TV' : 'AirPlay'; });
-$('#playerDialog').addEventListener('close', () => { saveProgress(); video.pause(); if(hls){hls.destroy();hls=null;} playbackSession=null;video.removeAttribute('src'); $$('track',video).forEach(t => t.remove()); video.load(); current = null; captionEpoch++; playIntent++; $('#airplayButton span').textContent = 'AirPlay'; render(); });
-$('#subtitleSelect').addEventListener('change', setSubtitleMode);
+$('#playerDialog').addEventListener('close', () => { saveProgress(); video.pause(); if(hls){hls.destroy();hls=null;} playbackSession=null;captionPreparation++;captionsInHls=false;video.removeAttribute('src'); $$('track',video).forEach(t => t.remove()); video.load(); current = null; captionEpoch++; playIntent++; $('#airplayButton span').textContent = 'AirPlay'; render(); });
+$('#subtitleSelect').addEventListener('change',()=>{setSubtitleMode();prepareTVSubtitles();});
 $('#back10').onclick = () => video.currentTime = Math.max(0,video.currentTime-10);
 $('#forward10').onclick = () => { if(Number.isFinite(video.duration)) video.currentTime = Math.min(video.duration,video.currentTime+10); };
 $('#airplayButton').onclick = () => {
+  if (current?.subtitles.length && activePlaybackType==='hls' && (!captionsInHls || captionReadySelection!==chosenLanguage())) { prepareTVSubtitles().then(ready=>{if(ready)toast('TV subtitles ready. Tap AirPlay again to choose your TV.');}); return; }
   if (typeof video.webkitShowPlaybackTargetPicker === 'function') { try { video.webkitShowPlaybackTargetPicker(); } catch { $('#playerNote').textContent = 'Start playback, then tap AirPlay again. Make sure your TV is on the same Wi-Fi.'; } }
   else { renderLan(); open('tvDialog'); }
 };
@@ -268,7 +298,7 @@ function openSubtitleLanguage() {
         const lang = $('#uploadLanguage').value;
         const updated = await api('/api/items/' + pending.id + '/subtitles',{method:'POST', body:JSON.stringify({lang,label:lang === 'en' ? 'English' : '中文',url:result.url})});
         library.items = library.items.map(i => i.id === pending.id ? updated : i);
-        if (current?.id === pending.id) { const time = video.currentTime; current = updated; attachTracks(); const idx = current.subtitles.findIndex(t => t.lang === lang); $('#subtitleSelect').value = String(idx); setSubtitleMode(); video.currentTime = time; }
+        if (current?.id === pending.id) { current = {...updated,subtitles:[...current.subtitles.filter(t=>!updated.subtitles.some(u=>u.lang===t.lang)),...updated.subtitles]}; attachTracks(); const idx = current.subtitles.findIndex(t => t.lang === lang); $('#subtitleSelect').value = String(idx); setSubtitleMode(); await prepareTVSubtitles({force:true}); }
         close('languageDialog'); toast('Subtitle track added'); render(); pendingSubtitle = null;
       } catch (error) { $('#subtitleMessage').textContent = error.message; }
       finally { $('#confirmSubtitle').disabled = false; }
@@ -331,7 +361,7 @@ $('#syncButton').onclick = async () => {
 $('#preferredLanguage').value = preference;
 $('#preferredLanguage').onchange = event => { preference = event.target.value; write('language',preference); toast('Subtitle preference saved'); };
 function renderLan() {
-  $('#lanInfo').innerHTML = library.lan ? `Your phone / TV address:<br>${library.addresses.map(a=>`<a href="http://${esc(a)}:${library.port}">http://${esc(a)}:${library.port}</a>`).join('<br>') || 'No Wi-Fi address detected. Connect this computer to your local network.'}<br>Keep this computer awake while watching.` : 'For uploaded videos on your TV, stop the server and run <code>npm run start:lan</code>. Open the network address printed in the terminal on your iPhone. Keep this computer awake.';
+  $('#lanInfo').innerHTML = library.publicUrl ? `Your homelab address:<br><a href="${esc(library.publicUrl)}">${esc(library.publicUrl)}</a><br>Your TV must be able to reach this address. Keep Novafix running while watching.` : library.lan ? `Your phone / TV address:<br>${library.addresses.map(a=>`<a href="http://${esc(a)}:${library.port}">http://${esc(a)}:${library.port}</a>`).join('<br>') || 'No Wi-Fi address detected. Connect this computer to your local network.'}<br>Keep this computer awake while watching.` : 'For uploaded videos on your TV, stop the server and run <code>npm run start:lan</code>. Open the network address printed in the terminal on your iPhone. Keep this computer awake.';
 }
 $('#exportLibrary').onclick = () => {
   const url = URL.createObjectURL(new Blob([JSON.stringify({items:library.items},null,2)],{type:'application/json'}));
@@ -405,8 +435,62 @@ $('#findSubtitles').onclick=async()=>{
  $('#findSubtitles').disabled=true;$('#playerNote').textContent='Searching English and Chinese subtitles…';const id=current.id,session=playbackSession;
  const results=await Promise.allSettled(['en','zh'].map(lang=>api('/api/playback/'+session+'/subtitles',{method:'POST',body:JSON.stringify({lang})})));
  if(current?.id===id && playbackSession===session){
-  const found=results.filter(r=>r.status==='fulfilled').map(r=>r.value);current.subtitles=[...current.subtitles.filter(s=>!found.some(f=>f.lang===s.lang)),...found];attachTracks();
+  const found=results.filter(r=>r.status==='fulfilled').map(r=>r.value);current.subtitles=[...current.subtitles.filter(s=>!found.some(f=>f.lang===s.lang)),...found];attachTracks();await prepareTVSubtitles({force:true});
   $('#playerNote').textContent=found.length?'Found '+found.map(s=>s.label).join(' & ')+'. Choose a track in the subtitle menu. '+results.filter(r=>r.status==='rejected').map(r=>r.reason.message).join(' '):results.map(r=>r.reason.message).join(' ');
  }
  $('#findSubtitles').disabled=false;
 };
+
+// Preparation stays on the server; saving streams the finished file to the browser.
+function renderDownload(job) {
+ downloadJob=job;
+ $('#downloadStatus').textContent=job.state==='preparing'?`Preparing ${job.title} · ${job.progress}%${job.burn?' · TV-safe subtitles':''}`:job.state==='ready'?`${job.title} is ready. Save it to your device, or play this copy and AirPlay it. Kept on the server for 24 hours.`:job.error;
+ $('#downloadProgress').hidden=job.state!=='preparing';$('#downloadProgress').value=job.progress;
+ $('#downloadSave').hidden=job.state!=='ready';$('#downloadPlay').hidden=job.state!=='ready';$('#downloadCancel').hidden=job.state!=='preparing';
+ if(job.url){$('#downloadSave').href=job.url;$('#downloadSave').download=job.filename;}
+}
+async function recentDownloads() {
+ const data=await api('/api/downloads');
+ $('#downloadList').innerHTML=data.items.length?'<h3>Recent copies</h3>'+data.items.map(j=>`<button class="download-entry" data-download-id="${esc(j.id)}"><span>${esc(j.title)}${j.burn?' · TV-safe':''}</span><small>${j.state==='ready'?'Ready to save':j.state==='preparing'?j.progress+'% · Preparing':'Failed · Retry from player'}</small></button>`).join(''):'<p class="field-help">Your prepared copies will appear here, including after a server restart.</p>';
+}
+async function pollDownload() {
+ clearTimeout(downloadTimer);
+ if(!downloadJob||!$('#downloadDialog').open)return;
+ try{const job=await api('/api/downloads/'+downloadJob.id);renderDownload(job);if(job.state==='preparing')downloadTimer=setTimeout(pollDownload,2000);else await recentDownloads();}catch(error){$('#downloadStatus').textContent=error.message;}
+}
+async function openDownloads(tvSafe=false) {
+ $('#downloadMovie').textContent=current?`Prepare ${current.type==='episode'?current.series+' · ':''}${current.title}`:'Play a movie or episode to prepare a new copy.';
+ $('#prepareDownload').disabled=!playbackSession;
+ const language=chosenLanguage();
+ $('#downloadMode').innerHTML='<option value="soft">MP4 · include available subtitle tracks</option><option value="none">MP4 · video and audio only</option>'+(current?.subtitles||[]).map(t=>`<option value="${esc(t.lang)}">TV-safe · burn in ${esc(t.label)}</option>`).join('')+(current?.subtitles.some(t=>t.lang==='en')&&current?.subtitles.some(t=>t.lang.startsWith('zh'))?'<option value="dual">TV-safe · burn in English + 中文</option>':'');
+ if(tvSafe && language!=='off' && [...$('#downloadMode').options].some(o=>o.value===language))$('#downloadMode').value=language;
+ else if(tvSafe && current?.subtitles.length)$('#downloadMode').value=current.subtitles[0].lang;
+ $('#downloadStatus').textContent=tvSafe?'TV-safe copies keep the subtitles in the picture, including on TVs that omit caption tracks. This takes longer to prepare.':'';
+ for(const id of ['downloadProgress','downloadSave','downloadPlay','downloadCancel'])$('#'+id).hidden=true;
+ open('downloadDialog');
+ try{await recentDownloads();if(downloadJob){renderDownload(downloadJob);pollDownload();}}catch(error){$('#downloadStatus').textContent=error.message;}
+}
+$('#downloadButton').onclick=()=>openDownloads();
+$('#downloadsButton').onclick=()=>openDownloads();
+$('#tvFallback').onclick=()=>openDownloads(true);
+$('#prepareDownload').onclick=async()=>{
+ if(!playbackSession)return;
+ $('#prepareDownload').disabled=true;$('#downloadStatus').textContent='Starting preparation…';
+ try{
+  const mode=$('#downloadMode').value;
+  const job=await api('/api/playback/'+playbackSession+'/download',{method:'POST',body:JSON.stringify({duration:video.duration,subtitles:mode!=='none',burn:['soft','none'].includes(mode)?'':mode})});
+  renderDownload(job);pollDownload();await recentDownloads();
+ }catch(error){$('#downloadStatus').textContent=error.message;}finally{$('#prepareDownload').disabled=!playbackSession;}
+};
+$('#downloadList').onclick=async event=>{const b=event.target.closest('[data-download-id]');if(!b)return;try{renderDownload(await api('/api/downloads/'+b.dataset.downloadId));pollDownload();}catch(error){toast(error.message);}};
+$('#downloadCancel').onclick=async()=>{if(!downloadJob)return;try{await api('/api/downloads/'+downloadJob.id,{method:'DELETE'});pollDownload();}catch(error){toast(error.message);}};
+$('#downloadPlay').onclick=async()=>{
+ if(downloadJob?.state!=='ready')return;
+ const job=downloadJob;saveProgress();video.pause();captionEpoch++;captionPreparation++;captionsInHls=true;captionReadySelection=null;
+ const item=library.items.find(i=>i.id===job.itemId);current={...(item||{id:job.itemId,title:job.title}),subtitles:job.subtitles||[]};playbackSession=null;activePlaybackType='file';
+ $$('track',video).forEach(t=>t.remove());$('#dualCaptions').replaceChildren();subtitlesForCurrent(job.burn?'off':preference);
+ $('#playerTitle').textContent=job.title;$('#playerDescription').textContent=job.burn?'Prepared copy with subtitles permanently in the picture.':'Prepared MP4 with available embedded subtitles.';$('#playerCredit').hidden=true;$('#findSubtitles').hidden=true;$('#downloadButton').disabled=true;
+ $('#playerNote').textContent=job.burn?'TV-safe subtitles are part of this video. Tap AirPlay to watch on TV.':'Use the native player subtitle menu for embedded tracks.';$('#tvCaptionStatus').textContent='';$('#episodeList').replaceChildren();updatePlayerList();
+ close('downloadDialog');open('playerDialog');mountPlayback(job.playbackUrl);video.play().catch(()=>{});
+};
+$('#downloadDialog').addEventListener('close',()=>clearTimeout(downloadTimer));
