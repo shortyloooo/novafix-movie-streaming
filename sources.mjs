@@ -39,11 +39,11 @@ async function limited(response, max = 8 * 1024 * 1024) {
   for await (const chunk of response.body) { size += chunk.length; if (size > max) throw new Error('Provider response is too large.'); chunks.push(Buffer.from(chunk)); }
   return Buffer.concat(chunks).toString('utf8');
 }
-async function request(path, { ticket, json = true, fetcher = fetch } = {}) {
+async function request(path, { ticket, json = true, fetcher = fetch, signal, timeoutMs = 25000 } = {}) {
   if (Date.now() < retryAt) throw new Error('Source rate limit reached. Wait before retrying.');
   const url = new URL(path, BINGE_ORIGIN);
   if (url.origin !== BINGE_ORIGIN) throw new Error('Invalid provider URL.');
-  const response = await fetcher(url.href, { signal: AbortSignal.timeout(25000), headers: { Accept: json ? 'application/json' : 'text/html', Referer: BINGE_ORIGIN + '/', ...(ticket ? { 'X-BB-Player': '1', 'X-BB-Ticket': ticket } : {}) } });
+  const response = await fetcher(url.href, { signal: signal ? AbortSignal.any([signal,AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs), headers: { Accept: json ? 'application/json' : 'text/html', Referer: BINGE_ORIGIN + '/', ...(ticket ? { 'X-BB-Player': '1', 'X-BB-Ticket': ticket } : {}) } });
   if (response.status === 429) { retryAt = Date.now() + Math.max(60, Number(response.headers.get('retry-after')) || 60) * 1000; throw new Error('The source is rate limiting requests. Try again later.'); }
   if (!response.ok) throw new Error(`BingeBang returned HTTP ${response.status}.`);
   const text = await limited(response);
@@ -67,23 +67,31 @@ export function catalogueEpisode(row) {
 const metadataCaches=new WeakMap();
 function metadataCache(fetcher){let cache=metadataCaches.get(fetcher);if(!cache){cache=new Map();metadataCaches.set(fetcher,cache);}return cache;}
 function policyFields(row){return {heat:Number(row.popularity || row.heat)||0,trendingRank:Number(row.trendingRank)||0,featuredRank:Number(row.featuredRank)||0,policyChecked:true,anime:animeStatus(row)===true,genreIds:genreIds(row),originalLanguage:row.original_language || row.originalLanguage || '',originCountries:(row.production_countries || row.origin_country || []).map(c=>typeof c==='string'?c:c.code || c.iso_3166_1).filter(Boolean)};}
-export async function filterCatalogueRows(rows,type='movie',fetcher=fetch){
- const cache=metadataCache(fetcher),accepted=[];
- // Metadata is only fetched for ambiguous animated titles. Japanese live action
- // and Western animation remain distinct from anime.
- for(const row of rows){
-  if(titleYear(row)<MIN_MOVIE_YEAR)continue;
-  let full=row,status=animeStatus(row);
-  if(status===null){
-   const key=type+':'+row.id;let saved=cache.get(key);
-   if(!saved || saved.until<Date.now()){
-    try{const detail=await request(`/api/${type}/${encodeURIComponent(row.id)}`,{fetcher});saved={data:detail,until:Date.now()+24*60*60*1000};cache.set(key,saved);if(cache.size>5000)cache.delete(cache.keys().next().value);}catch{continue;}
+export async function filterCatalogueRows(rows,type='movie',fetcher=fetch,{signal,timeoutMs=8000,requestDetail,onIncomplete}={}){
+ const cache=metadataCache(fetcher),accepted=new Array(rows.length);let next=0;
+ const detailRequest=requestDetail || ((url,options)=>request(url,{...options,fetcher}));
+ // Preserve source order while checking ambiguous animation with a small,
+ // bounded worker pool. Known live-action titles need no metadata requests.
+ const worker=async()=>{
+  for(;;){
+   signal?.throwIfAborted();const index=next++;if(index>=rows.length)return;
+   const row=rows[index];if(titleYear(row)<MIN_MOVIE_YEAR)continue;
+   let full=row,status=animeStatus(row);
+   if(status===null){
+    const key=type+':'+row.id;let saved=cache.get(key);
+    if(!saved || saved.until<Date.now()){
+     try{const detail=await detailRequest(`/api/${type}/${encodeURIComponent(row.id)}`,{signal,timeoutMs});saved={data:detail,until:Date.now()+24*60*60*1000};}
+     catch(error){signal?.throwIfAborted();saved={error:true,until:Date.now()+30000};}
+     cache.set(key,saved);if(cache.size>5000)cache.delete(cache.keys().next().value);
+    }
+    if(saved.error){onIncomplete?.();continue;}
+    full={...row,...saved.data};status=animeStatus(full);
    }
-   full={...row,...saved.data};status=animeStatus(full);
+   if(status===false)accepted[index]={...full,policyChecked:true,anime:false};
   }
-  if(status===false)accepted.push({...full,policyChecked:true,anime:false});
- }
- return accepted;
+ };
+ await Promise.all(Array.from({length:Math.min(3,rows.length)},worker));
+ return accepted.filter(Boolean);
 }
 export function catalogueSeries(row){
  const page=sourcePath(row.url);

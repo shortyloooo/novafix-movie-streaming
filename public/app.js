@@ -12,7 +12,8 @@ let captionsInHls=false,captionPreparation=0,captionReadySelection=null,download
 video.textTracks.addEventListener('addtrack',()=>setTimeout(setSubtitleMode,0));
 let catalogue={key:'',page:1,items:[],total:0,totalPages:0,loading:false,error:''};
 let catalogueEpoch=0, catalogueTimer, catalogueAbort, playIntent=0, seriesEpoch=0, activeSeries=null, seriesEpisodes=[];
-const catalogueSaves=new Map();
+const catalogueSaves=new Map(),cataloguePageCache=new Map();
+let catalogueRefreshTimer,catalogueRefreshAttempts=0;
 function browsingCatalogue(){return ['movies','series'].includes(view) || (view==='home' && !!query);}
 function itemById(id){return library.items.find(i=>i.id===id) || catalogue.items.find(i=>i.id===id) || seriesEpisodes.find(i=>i.id===id);}
 async function ensureLibraryItem(id){
@@ -25,44 +26,59 @@ function catalogueParams(page=catalogue.page){
   return new URLSearchParams({type:view==='series'?'tv':'movie',page:String(page),query,genre:filter,from:$('#catalogueFrom').value,to:$('#catalogueTo').value,sort:$('#catalogueSort').value});
 }
 function refreshCatalogue({resetPage=true,force=false,immediate=false}={}){
-  clearTimeout(catalogueTimer);if(resetPage)catalogue.page=1;
-  catalogueEpoch++;catalogueAbort?.abort();catalogueAbort=null;catalogue.key='';
+  clearTimeout(catalogueTimer);clearTimeout(catalogueRefreshTimer);catalogueRefreshAttempts=0;if(resetPage)catalogue.page=1;
+  catalogueEpoch++;catalogueAbort?.abort();catalogueAbort=null;
   if(!browsingCatalogue())return;
-  catalogue.loading=true;catalogue.error='';catalogue.items=[];render();
-  const epoch=catalogueEpoch;
-  catalogueTimer=setTimeout(()=>{if(epoch===catalogueEpoch)fetchCatalogue(force);},immediate?0:350);
+  const key=catalogueParams().toString(),cached=cataloguePageCache.get(key);
+  const previous=catalogue.key===key&&catalogue.items.length?catalogue:null;
+  if(force)cataloguePageCache.clear();
+  const reusable=cached&&Date.now()-cached.updated<10*60*1000?cached.data:previous;
+  catalogue=reusable?{...reusable,key,loading:!!force,error:'',warning:''}:{...catalogue,key,loading:true,error:'',warning:'',items:[]};
+  render();const epoch=catalogueEpoch;
+  catalogueTimer=setTimeout(()=>{if(epoch===catalogueEpoch)fetchCatalogue(force);},immediate||reusable?0:250);
 }
 async function fetchCatalogue(force=false){
   if(!browsingCatalogue())return;
-  const epoch=++catalogueEpoch;const params=catalogueParams();catalogue.key=params.toString();
+  const epoch=++catalogueEpoch,params=catalogueParams(),key=params.toString();catalogue.key=key;
   const controller=new AbortController();catalogueAbort?.abort();catalogueAbort=controller;
   if(force)params.set('refresh','1');
   try{
     const data=await api('/api/catalogue/'+(view==='series'?'series':'movies')+'?'+params,{signal:controller.signal});
     if(epoch!==catalogueEpoch)return;
-    catalogue={...data,key:catalogueParams().toString(),loading:false,error:''};render();
-  }catch(error){if(epoch===catalogueEpoch && error.name!=='AbortError'){catalogue.loading=false;catalogue.error=error.message;render();}}
-  finally{if(catalogueAbort===controller)catalogueAbort=null;}
+    catalogue={...data,key,loading:false,error:''};
+    cataloguePageCache.delete(key);cataloguePageCache.set(key,{data,updated:Date.now()});
+    while(cataloguePageCache.size>24)cataloguePageCache.delete(cataloguePageCache.keys().next().value);
+    render();
+    if(data.refreshing&&catalogueRefreshAttempts++<20)catalogueRefreshTimer=setTimeout(()=>{if(epoch===catalogueEpoch&&browsingCatalogue())fetchCatalogue();},1500);
+  }catch(error){
+    if(epoch===catalogueEpoch&&error.name!=='AbortError'){
+      catalogue.loading=false;
+      if(catalogue.items.length){catalogue.error='';catalogue.warning='Showing previously loaded results. '+error.message;catalogue.refreshing=false;}
+      else catalogue.error=error.message;
+      render();
+    }
+  }finally{if(catalogueAbort===controller)catalogueAbort=null;}
 }
 function renderCatalogue(){
   $('#catalogueControls').hidden=false;$('#catalogueHint').hidden=false;$('.sort-label').hidden=true;$('#allMoviesLink').hidden=true;
   const searching=!!query,isSeries=view==='series';
   $('#catalogueSort option[data-tv-only]').hidden=!isSeries;$('#catalogueSort option[data-tv-only]').disabled=!isSeries;
   $$('#catalogueControls input, #catalogueControls select, #filters button').forEach(el=>el.disabled=searching);
-  $('#catalogueHint').textContent=searching?'Searching matching titles from 2001 onward. Anime is hidden.':'Movies and series from 2001 onward · Anime hidden · Browse by year or search for a title.';
+  $('#catalogueHint').textContent=(searching?'Searching matching titles from 2001 onward. Anime is hidden.':'Movies and series from 2001 onward · Anime hidden · Browse by year or search for a title.')+(catalogue.warning?' '+catalogue.warning:catalogue.refreshing?' Showing cached results while the source refreshes.':'');
   $('#shelfKicker').textContent=isSeries?'FULL SERIES · SEASONS & EPISODES':'THE FULL MOVIE CATALOGUE';
   $('#shelfTitle').innerHTML=esc(searching?`Results for “${query}”`:isSeries?'Find your next series':'Movies from 2001 onward')+'<span>.</span>';
-  $('#collectionCount').textContent=catalogue.loading?'Loading…':catalogue.error?'':catalogue.total.toLocaleString()+' source matches';
+  $('#collectionCount').textContent=catalogue.loading?(catalogue.items.length?'Updating…':'Loading…'):catalogue.error?'':catalogue.total.toLocaleString()+' source matches';
   $('#latestEpisodeSection').hidden=true;$('#continueSection').hidden=true;
-  const pagination=$('#cataloguePagination');pagination.hidden=catalogue.loading || !!catalogue.error || !catalogue.total;
-  if(catalogue.loading)$('#movieGrid').innerHTML='<div class="empty-state"><h3>Opening the full catalogue…</h3><p>Finding matching titles from 2001 onward. The first visit can take a few seconds.</p></div>';
+  const pagination=$('#cataloguePagination');pagination.hidden=(catalogue.loading&&!catalogue.items.length) || !!catalogue.error || !catalogue.total;
+  $('#movieGrid').setAttribute('aria-busy',String(catalogue.loading));
+  if(catalogue.loading&&!catalogue.items.length)$('#movieGrid').innerHTML='<div class="empty-state"><h3>Opening the full catalogue…</h3><p>Finding matching titles from 2001 onward. The first visit can take a few seconds.</p></div>';
   else if(catalogue.error)$('#movieGrid').innerHTML=`<div class="empty-state"><h3>The catalogue couldn’t be loaded.</h3><p>${esc(catalogue.error)}</p><button class="button outline" data-action="retry-catalogue">Refresh this selection</button></div>`;
   else if(!catalogue.items.length)$('#movieGrid').innerHTML='<div class="empty-state"><h3>No matching titles on this page</h3><p>Movies and series before 2001 and anime are hidden. Try another title, year range, or the next page.</p><button class="button outline" data-action="reset-catalogue">Clear search & filters</button></div>';
   else $('#movieGrid').innerHTML=catalogue.items.map(card).join('');
   $('#cataloguePrev').disabled=catalogue.page<=1;$('#catalogueNext').disabled=catalogue.page>=catalogue.totalPages;
   $('#cataloguePageInput').value=catalogue.page;$('#cataloguePageInput').max=Math.max(1,catalogue.totalPages);
   $('#cataloguePageCount').textContent='of '+Math.max(1,catalogue.totalPages).toLocaleString();
-  $('#sourceStatus').textContent=catalogue.loading?'Opening the full BingeBang movie catalogue…':catalogue.error?'BingeBang catalogue needs attention':'BingeBang · 2001 onward · Anime hidden';
+  $('#sourceStatus').textContent=catalogue.loading?(catalogue.items.length?'Updating the catalogue…':'Loading matching catalogue titles…'):catalogue.error?'BingeBang catalogue needs attention':'BingeBang · 2001 onward · Anime hidden';
 }
 
 async function api(path, options = {}) {
@@ -89,6 +105,7 @@ function card(item) {
 function render() {
   updateCounts();
   if(browsingCatalogue()){renderCatalogue();return;}
+  $('#movieGrid').removeAttribute('aria-busy');
   $('#catalogueControls').hidden=true;$('#catalogueHint').hidden=true;$('#cataloguePagination').hidden=true;$('.sort-label').hidden=false;$('#allMoviesLink').hidden=view!=='home';
   $$('#filters button').forEach(el=>el.disabled=false);
   const items = library.items.filter(item => ((view!=='movies' && (view!=='home' || !!query)) || item.type === 'movie') && (view !== 'series' || item.type === 'episode') && (view !== 'watchlist' || saved.has(item.id)) && (filter === 'all' || item.genre.toLowerCase().includes(filter.toLowerCase())) && (!query || [item.title, item.genre, item.series, item.description].join(' ').toLowerCase().includes(query.toLowerCase())));
@@ -123,7 +140,7 @@ function setView(next) {
   if(view==='series')$('#catalogueSort').value='hot';else if($('#catalogueSort').value==='hot')$('#catalogueSort').value='oldest';
   $('#searchScope').value=view==='series'?'series':'movies';$('#searchInput').placeholder=view==='series'?'Search series, e.g. Victorious…':'Search movies from 2001 onward…';
   document.body.classList.toggle('browsing', view !== 'home' || !!query);
-  if(browsingCatalogue())refreshCatalogue({immediate:true});else{catalogueEpoch++;clearTimeout(catalogueTimer);catalogueAbort?.abort();render();}
+  if(browsingCatalogue())refreshCatalogue({immediate:true});else{catalogueEpoch++;clearTimeout(catalogueTimer);clearTimeout(catalogueRefreshTimer);catalogueAbort?.abort();render();}
 }
 function updateHero() {
   const candidates=library.items.filter(i=>i.type==='movie' && i.provider==='bingebang').sort((a,b)=>(a.trendingRank || 9999)-(b.trendingRank || 9999)||(b.heat || 0)-(a.heat || 0));
@@ -351,6 +368,7 @@ $('#feedForm').onsubmit = async event => {
   finally { button.disabled = false; }
 };
 $('#syncButton').onclick = async () => {
+  cataloguePageCache.clear();
   if(browsingCatalogue()){refreshCatalogue({resetPage:false,force:true,immediate:true});return;}
   if(!library.feeds.length && !library.sources?.some(s=>s.enabled)) { open('settingsDialog'); return; }
   $('#syncButton').disabled = true; $('#syncButton').classList.add('spin');

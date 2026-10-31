@@ -1,12 +1,67 @@
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { randomBytes, createHash, createDecipheriv } from 'node:crypto';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import { toVtt } from './lib.mjs';
 import { parseCues, dualCues, vttSegment, subtitlePlaylist, captionMaster, transportTimestamp, fragmentedTimestamp } from './captions.mjs';
 const sessions=new Map();
 const dnsCache=new Map();
+const timeoutFailure=()=>Object.assign(new DOMException('The upstream media server stopped responding. Reopen the title to retry.','TimeoutError'),{status:504});
+
+// A fetch timeout must bound header/next-chunk waits, not a whole movie's duration.
+// Keep the body as a web stream so cancellation cannot emit an unhandled error
+// on a Readable.fromWeb adapter after the downstream connection has closed.
+export async function fetchMedia(value,options={}, {timeoutMs=45000,fetcher=fetch}={}){
+ const controller=new AbortController();let timer;
+ const clear=()=>{clearTimeout(timer);timer=undefined;};
+ const arm=()=>{clear();timer=setTimeout(()=>controller.abort(timeoutFailure()),timeoutMs);timer.unref();};
+ const signal=options.signal?AbortSignal.any([controller.signal,options.signal]):controller.signal;
+ arm();let response;
+ try{response=await fetcher(value,{...options,signal});}catch(error){clear();throw error;}clear();
+ if(!response.body)return response;
+ const reader=response.body.getReader();let released=false;
+ const release=()=>{clear();if(!released){reader.releaseLock();released=true;}};
+ const body=new ReadableStream({
+  async pull(stream){
+   arm();
+   try{const {done,value}=await reader.read();clear();if(done){release();stream.close();}else stream.enqueue(value);}
+   catch(error){release();stream.error(error);}
+  },
+  async cancel(reason){
+   clear();controller.abort(reason);
+   try{await reader.cancel(reason);}catch{}finally{release();}
+  },
+ },{highWaterMark:0});
+ return new Response(body,{status:response.status,statusText:response.statusText,headers:response.headers});
+}
+
+async function relayBody(response,res,status,headers){
+ if(!response.body){res.writeHead(status,headers);res.end();return;}
+ const reader=response.body.getReader();let disconnected=res.destroyed,outputError;
+ const cancel=()=>{reader.cancel().catch(()=>{});};
+ const closed=()=>{disconnected=true;cancel();};
+ const failed=error=>{outputError=error;cancel();};
+ res.on('close',closed);res.on('error',failed);
+ try{
+  while(!disconnected){
+   const {done,value}=await reader.read();
+   if(disconnected)break;
+   if(outputError)throw outputError;
+   if(!res.headersSent)res.writeHead(status,headers);
+   if(done){res.end();break;}
+   if(!res.write(value))await new Promise((resolve,reject)=>{
+    const clean=()=>{res.off('drain',drained);res.off('close',stopped);res.off('error',errored);};
+    const drained=()=>{clean();resolve();},stopped=()=>{clean();resolve();},errored=error=>{clean();reject(error);};
+    res.once('drain',drained);res.once('close',stopped);res.once('error',errored);
+    if(res.destroyed)stopped();
+   });
+  }
+ }catch(error){
+  if(!disconnected)throw error;
+ }finally{
+  await reader.cancel().catch(()=>{});reader.releaseLock();
+  res.off('close',closed);res.off('error',failed);
+ }
+}
 export function publicAddress(value){
  let address=value.toLowerCase();
  if(address.includes(':')){try{address=new URL('http://['+address+']/').hostname.slice(1,-1);}catch{return false;}}
@@ -29,7 +84,7 @@ async function safeUrl(value){
 async function upstream(value,options={}){
  let url=await safeUrl(value);
  for(let i=0;i<6;i++){
-  const response=await fetch(url,{...options,redirect:'manual',signal:AbortSignal.timeout(45000),headers:{'Accept-Encoding':'identity',Referer:'https://bingebang.st/',...options.headers}});
+  const response=await fetchMedia(url,{...options,redirect:'manual',headers:{'Accept-Encoding':'identity',Referer:'https://bingebang.st/',...options.headers}});
   if([301,302,303,307,308].includes(response.status)){
    const location=response.headers.get('location');await response.body?.cancel();
    if(!location)throw new Error('Media redirect has no destination.');url=await safeUrl(new URL(location,url).href);continue;
@@ -68,13 +123,17 @@ export function createSession(playback,item){
 }
 export function getSession(id){const s=sessions.get(id);if(!s||s.expires<Date.now())throw new Error('Playback session expired. Reopen the title to refresh its source.');s.expires=Date.now()+12*60*60*1000;return s;}
 export function addSubtitle(id,subtitle){const session=getSession(id);const key=randomBytes(12).toString('hex');session.resources.set(key,{content:toVtt(subtitle.content),kind:'subtitle'});const track={lang:subtitle.lang,label:subtitle.label,url:`/stream/${session.id}/${key}`};session.subtitleDefinitions.set(track.lang,track);return track;}
-export async function serveStream(req,res,pathname){
+export async function serveStream(req,res,pathname,{request=upstream}={}){
  const [, ,id,key]=pathname.split('/');const session=getSession(id);const resource=session.resources.get(key);
  if(!resource)throw new Error('Unknown media resource.');
  if(resource.kind==='caption-segment'){const content=vttSegment(resource.cues,resource.start,resource.end,resource.timestamp);res.writeHead(200,{'Content-Type':'text/vtt; charset=utf-8','Cache-Control':'private, max-age=3600','Content-Length':Buffer.byteLength(content)});res.end(req.method==='HEAD'?undefined:content);return;}
  if(resource.content!==undefined){const content=resource.content;res.writeHead(200,{'Content-Type':resource.kind==='playlist'?'application/vnd.apple.mpegurl':'text/vtt; charset=utf-8','Cache-Control':'private, max-age=3600','Content-Length':Buffer.byteLength(content)});res.end(req.method==='HEAD'?undefined:content);return;}
  const headers={};if(req.headers.range)headers.Range=req.headers.range;
- const {response,url}=await upstream(resource.url,{method:req.method==='HEAD' && resource.kind!=='playlist'?'HEAD':'GET',headers});
+ const controller=new AbortController();
+ const disconnected=()=>controller.abort(new DOMException('Playback client disconnected.','AbortError'));
+ res.once('close',disconnected);
+ try{
+ const {response,url}=await request(resource.url,{method:req.method==='HEAD' && resource.kind!=='playlist'?'HEAD':'GET',headers,signal:controller.signal});
  if(!response.ok){await response.body?.cancel();res.writeHead(response.status,{'Content-Type':'text/plain'});res.end('The upstream media server is unavailable. Reopen this title to refresh its link.');return;}
  const contentType=response.headers.get('content-type')||'';
  if(resource.kind==='playlist'||/mpegurl/i.test(contentType)){
@@ -89,9 +148,13 @@ export async function serveStream(req,res,pathname){
  }
  const outgoing={'Content-Type':/text\/html/i.test(contentType)?'application/octet-stream':contentType||'application/octet-stream','Cache-Control':'private, max-age=120','Accept-Ranges':'bytes'};
  for(const header of ['content-length','content-range'])if(response.headers.has(header))outgoing[header]=response.headers.get(header);
- res.writeHead(response.status,outgoing);
- if(req.method==='HEAD'){await response.body?.cancel();res.end();return;}
- try{await pipeline(Readable.fromWeb(response.body),res);}catch(error){if(!res.destroyed)throw error;}
+ if(req.method==='HEAD'){await response.body?.cancel();res.writeHead(response.status,outgoing);res.end();return;}
+ await relayBody(response,res,response.status,outgoing);
+ }catch(error){
+  if(res.destroyed || controller.signal.aborted)return;
+  if(error.name==='TimeoutError')throw Object.assign(new Error('The upstream media server timed out. Reopen the title to retry.'),{status:504});
+  throw Object.assign(new Error('The upstream media stream failed. Reopen the title to retry.'),{status:502,cause:error});
+ }finally{res.off('close',disconnected);}
 }
 
 async function readBytes(response,limit,{partial=false}={}) {

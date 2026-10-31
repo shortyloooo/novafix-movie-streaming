@@ -101,8 +101,11 @@ async function syncFeeds() {
   })();
   try { return await syncing; } finally { syncing = null; }
 }
-const catalogueBrowser=createCatalogueBrowser();
+const catalogueBrowser=createCatalogueBrowser({cachePath:path.join(path.dirname(DATA),'catalogue-cache.json')});
 const catalogueItems=new Map();
+for(const cached of await catalogueBrowser.cachedItems()){
+  try{const item=normalizeItem(cached,'scrape:bingebang');if(contentAllowed(item))catalogueItems.set(item.id,item);}catch{}
+}
 let sourceSync;
 async function syncSources() {
   if(process.env.NOVAFIX_DISABLE_SOURCE_SYNC==='1')return [];
@@ -141,11 +144,16 @@ const server = http.createServer(async (req, res) => {
     }
     if(req.method==='GET' && ['/api/catalogue/movies','/api/catalogue/series'].includes(pathname)){
       if(u.searchParams.get('refresh')==='1')catalogueBrowser.clear();
-      const result=await catalogueBrowser.page({...Object.fromEntries(u.searchParams),type:pathname.endsWith('/series')?'tv':'movie'});
-      const items=result.items.map(i=>normalizeItem(i,'scrape:bingebang'));
-      for(const item of items){catalogueItems.delete(item.id);catalogueItems.set(item.id,item);}
-      while(catalogueItems.size>20000)catalogueItems.delete(catalogueItems.keys().next().value);
-      return json(res,200,{...result,items});
+      const controller=new AbortController(),cancel=()=>controller.abort(new DOMException('Catalogue client disconnected.','AbortError'));
+      res.once('close',cancel);
+      try{
+        const result=await catalogueBrowser.page({...Object.fromEntries(u.searchParams),type:pathname.endsWith('/series')?'tv':'movie'},{signal:controller.signal});
+        if(res.destroyed)return;
+        const items=result.items.map(i=>normalizeItem(i,'scrape:bingebang'));
+        for(const item of items){catalogueItems.delete(item.id);catalogueItems.set(item.id,item);}
+        while(catalogueItems.size>20000)catalogueItems.delete(catalogueItems.keys().next().value);
+        return json(res,200,{...result,items});
+      }finally{res.off('close',cancel);}
     }
     if(req.method==='GET' && /^\/api\/series\/[^/]+(?:\/season\/\d+)?$/.test(pathname)){
       const parts=pathname.split('/'),item=db.items.find(i=>i.id===parts[3]);
@@ -241,7 +249,11 @@ const server = http.createServer(async (req, res) => {
       return await serveFile(req, res, path.join(ROOT, 'public'), pathname === '/' ? 'index.html' : pathname.slice(1));
     }
     throw fail('Endpoint not found.', 404);
-  } catch (error) { if (!res.headersSent && !res.destroyed) json(res, error.status || 400, { error: error.message }); }
+  } catch (error) {
+    if(res.destroyed)return;
+    if(!res.headersSent)json(res,error.status || 400,{error:error.message});
+    else res.destroy(); // A broken media response must end; later requests still work.
+  }
 });
 server.requestTimeout = 60 * 60 * 1000;
 server.listen(PORT, LAN ? '0.0.0.0' : '127.0.0.1', () => {
@@ -255,4 +267,4 @@ const timer = setInterval(() => Promise.all([syncSources(),syncFeeds(),downloads
 downloads.cleanup().catch(console.error);
 syncFeeds().catch(console.error);
 if(process.env.NOVAFIX_DISABLE_SOURCE_SYNC!=='1')syncSources().catch(console.error);
-for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { clearInterval(timer); downloads.close(); server.close(() => process.exit(0)); const forced=setTimeout(()=>process.exit(0),10000); forced.unref(); });
+for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { clearInterval(timer); downloads.close(); server.close(() => { catalogueBrowser.flush().catch(console.error).finally(()=>process.exit(0)); }); const forced=setTimeout(()=>process.exit(0),10000); forced.unref(); });
