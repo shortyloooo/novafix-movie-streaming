@@ -9,7 +9,7 @@ export function mediaUrl(value) {
 export function normalizeItem(item, sourceId = 'manual') {
   const url = mediaUrl(item.url);
   const sourcePage = httpUrl(item.sourcePage);
-  const provider = item.provider === 'bingebang' && sourcePage && new URL(sourcePage).origin === 'https://bingebang.st' ? 'bingebang' : '';
+  const provider = sourcePage && ((item.provider === 'bingebang' && new URL(sourcePage).origin === 'https://bingebang.st') || (item.provider === 'bingr' && new URL(sourcePage).origin === 'https://bingr.st' && /^\/(movie|tv)\/\d+$/.test(new URL(sourcePage).pathname))) ? item.provider : '';
   if (!item.title?.trim() || (!url && !provider)) throw new Error('A title and direct HTTP(S) video URL are required.');
   const short = (v, n = 300) => String(v ?? '').slice(0, n);
   return {

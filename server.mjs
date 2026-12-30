@@ -8,8 +8,9 @@ import { Transform } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import { createDownloads } from './downloads.mjs';
 import { createCatalogueBrowser } from './catalogue.mjs';
+import {createBingr,createFailover} from './bingr.mjs';
 import { contentAllowed } from './policy.mjs';
-import { scrapeCatalogue, resolvePlayback, findSubtitle, getSeriesDetails, getSeriesEpisodes } from './sources.mjs';
+import { scrapeCatalogue, resolvePlayback, findSubtitle, getSeriesDetails, getSeriesEpisodes, sourceRequest, catalogueMovie, catalogueSeries } from './sources.mjs';
 import { createSession, getSession, addSubtitle, serveStream, packageCaptions, registerResource, readSubtitleTracks } from './relay.mjs';
 import { httpUrl, normalizeItem, toVtt, byteRange, DEMOS } from './lib.mjs';
 
@@ -101,10 +102,12 @@ async function syncFeeds() {
   })();
   try { return await syncing; } finally { syncing = null; }
 }
-const catalogueBrowser=createCatalogueBrowser({cachePath:path.join(path.dirname(DATA),'catalogue-cache.json')});
+const bingr=createBingr({cachePath:path.join(path.dirname(DATA),'bingr-cache.json')});
+const catalogueBrowser=createFailover(bingr,createCatalogueBrowser({cachePath:path.join(path.dirname(DATA),'catalogue-cache.json'),pageTimeout:3500,requestTimeout:3000}));
+if(!db.sources.some(s=>s.id==='bingr'))db.sources.push({id:'bingr',name:'Bingr',enabled:true,lastSync:null,error:'',count:0});
 const catalogueItems=new Map();
 for(const cached of await catalogueBrowser.cachedItems()){
-  try{const item=normalizeItem(cached,'scrape:bingebang');if(contentAllowed(item))catalogueItems.set(item.id,item);}catch{}
+  try{const item=normalizeItem(cached,'scrape:'+cached.provider);if(contentAllowed(item))catalogueItems.set(item.id,item);}catch{}
 }
 let sourceSync;
 async function syncSources() {
@@ -112,11 +115,11 @@ async function syncSources() {
   if (sourceSync) return sourceSync;
   sourceSync = (async () => {
     const reports=[];
-    for (const source of db.sources.filter(s=>s.enabled)) {
+    for (const source of db.sources.filter(s=>s.enabled).sort((a,b)=>(a.id==='bingr'?-1:0)-(b.id==='bingr'?-1:0))) {
       try {
-        const entries=await scrapeCatalogue();
+        const entries=source.id==='bingr'?await bingr.scrape():await scrapeCatalogue(shortFetch);
         const items=entries.map(i=>normalizeItem(i,'scrape:'+source.id)).filter(i=>!db.hiddenItems.includes(i.id));
-        const existing=new Map(db.items.map(i=>[i.id,i]));
+        const existing=new Map(db.items.map(i=>[i.id,source.id==='bingr'&&i.provider==='bingebang'?{...i,trendingRank:0}:i]));
         for(const item of items){const previous=existing.get(item.id);item.addedAt=previous?.addedAt || item.addedAt;item.subtitles=previous?.subtitles || item.subtitles;existing.set(item.id,item);}
         const freshIds=new Set(items.map(i=>i.id));db.items=[...items,...existing.values()].filter((i,index,all)=>index<items.length || !freshIds.has(i.id));source.lastSync=new Date().toISOString();source.error='';source.count=items.length;reports.push({name:source.name,count:items.length});
       } catch(error){source.error=error.message;reports.push({name:source.name,error:error.message});}
@@ -124,6 +127,30 @@ async function syncSources() {
     await save();return reports;
   })();
   try{return await sourceSync;}finally{sourceSync=null;}
+}
+const shortFetch=(url,options={})=>fetch(url,{...options,signal:options.signal?AbortSignal.any([options.signal,AbortSignal.timeout(3000)]):AbortSignal.timeout(3000)});
+async function resolveLive(item){
+ const direct=()=>item.provider==='bingr'?bingr.resolve(item):resolvePlayback(item,shortFetch);
+ try{return await direct();}catch(primaryError){
+  // Provider IDs are unrelated. Switch only after matching title, original
+  // release year and type; never reuse an ID from a different catalogue.
+  const type=item.type==='movie'?'movie':'tv',title=item.type==='episode'?item.series:item.title;
+  const parent=item.type==='episode'?db.items.find(i=>i.type==='series'&&i.provider===item.provider&&i.remoteId===item.remoteId):item;
+  const year=parent?.year; if(!year)throw primaryError;
+  const name=s=>String(s).toLowerCase().replace(/[^a-z0-9]+/g,'');
+  try{
+   if(item.provider==='bingebang'){
+    const result=await bingr.page({type,query:title});
+    const found=result.items.find(i=>name(i.title)===name(title)&&i.year===year);
+    if(found)return await bingr.resolve({...found,...(item.type==='episode'?{type:'episode',season:item.season,episode:item.episode}:{} )});
+   }else{
+    const result=await sourceRequest('/api/search/'+type+'?query='+encodeURIComponent(title),{fetcher:shortFetch});
+    const row=(result.results||[]).find(r=>name(r.title||r.name)===name(title)&&String(r.year||r.release_date?.slice(0,4)||r.first_air_date?.slice(0,4))===year);
+    if(row){const matched=type==='movie'?catalogueMovie(row):catalogueSeries(row);return await resolvePlayback({...matched,...(item.type==='episode'?{type:'episode',season:item.season,episode:item.episode}:{})},shortFetch);}
+   }
+  }catch{}
+  throw new Error('No working source is available for this title. '+primaryError.message);
+ }
 }
 const server = http.createServer(async (req, res) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -149,7 +176,7 @@ const server = http.createServer(async (req, res) => {
       try{
         const result=await catalogueBrowser.page({...Object.fromEntries(u.searchParams),type:pathname.endsWith('/series')?'tv':'movie'},{signal:controller.signal});
         if(res.destroyed)return;
-        const items=result.items.map(i=>normalizeItem(i,'scrape:bingebang'));
+        const items=result.items.map(i=>normalizeItem(i,'scrape:'+i.provider));
         for(const item of items){catalogueItems.delete(item.id);catalogueItems.set(item.id,item);}
         while(catalogueItems.size>20000)catalogueItems.delete(catalogueItems.keys().next().value);
         return json(res,200,{...result,items});
@@ -159,11 +186,11 @@ const server = http.createServer(async (req, res) => {
       const parts=pathname.split('/'),item=db.items.find(i=>i.id===parts[3]);
       if(!item || item.type!=='series' || !contentAllowed(item))throw fail('Series not found.',404);
       if(parts[4]==='season'){
-        const items=(await getSeriesEpisodes(item,Number(parts[5]))).map(e=>normalizeItem(e,'scrape:bingebang')).filter(contentAllowed);
+        const items=(await (item.provider==='bingr'?bingr.episodes(item,Number(parts[5])):getSeriesEpisodes(item,Number(parts[5])))).map(e=>normalizeItem(e,'scrape:'+e.provider)).filter(contentAllowed);
         for(const episode of items)catalogueItems.set(episode.id,episode);
         return json(res,200,{items});
       }
-      return json(res,200,await getSeriesDetails(item));
+      return json(res,200,await (item.provider==='bingr'?bingr.series(item):getSeriesDetails(item)));
     }
     if(req.method==='POST' && pathname==='/api/catalogue/save'){
       const {id}=await body(req);const existing=db.items.find(i=>i.id===id);
@@ -183,8 +210,8 @@ const server = http.createServer(async (req, res) => {
       const item=db.items.find(i=>i.id===pathname.split('/')[3]);if(!item)throw fail('Title not found.',404);
       if(!contentAllowed(item))throw fail('This title is hidden by your catalogue preferences.',403);
       if(item.type==='series')throw fail('Choose an episode from the series first.');
-      if(item.provider!=='bingebang')return json(res,200,createSession({url:item.url,type:/\.m3u8(?:[?#]|$)/i.test(item.url)?'hls':'file',subtitles:item.subtitles},item));
-      const playback=await resolvePlayback(item);return json(res,200,createSession(playback,item));
+      if(!item.provider)return json(res,200,createSession({url:item.url,type:/\.m3u8(?:[?#]|$)/i.test(item.url)?'hls':'file',subtitles:item.subtitles},item));
+      const playback=await resolveLive(item);return json(res,200,createSession(playback,item));
     }
     if (req.method==='POST' && /^\/api\/playback\/[a-f0-9]{48}\/captions$/.test(pathname)) {
       const id=pathname.split('/')[3],session=getSession(id),{selection}=await body(req);
@@ -207,9 +234,9 @@ const server = http.createServer(async (req, res) => {
     }
     if(req.method==='PATCH' && pathname==='/api/sources/bingebang'){
       const {enabled}=await body(req);if(typeof enabled!=='boolean')throw fail('enabled must be true or false.');
-      db.sources.find(s=>s.id==='bingebang').enabled=enabled;await save();if(enabled)await syncSources();return json(res,200,{ok:true});
+      for(const source of db.sources)source.enabled=enabled;await save();if(enabled)await syncSources();return json(res,200,{ok:true});
     }
-    if (req.method === 'GET' && pathname === '/api/library') return json(res, 200, { items:db.items.filter(contentAllowed), feeds:db.feeds, sources:db.sources, sourceSyncing:!!sourceSync, lan: LAN, addresses, publicUrl:publicUrl?.origin||'', port: server.address().port });
+    if (req.method === 'GET' && pathname === '/api/library') return json(res, 200, { items:db.items.filter(contentAllowed), feeds:db.feeds, sources:db.sources, sourceSyncing:!!sourceSync,sourceHealth:catalogueBrowser.status(), lan: LAN, addresses, publicUrl:publicUrl?.origin||'', port: server.address().port });
     if (req.method === 'POST' && pathname === '/api/items') { const item = normalizeItem(await body(req)); db.items = [item, ...db.items.filter(i => i.id !== item.id)]; await save(); return json(res, 201, item); }
     if (req.method === 'DELETE' && pathname.startsWith('/api/items/')) { const id=pathname.split('/').pop();if(db.items.find(i=>i.id===id)?.provider)db.hiddenItems.push(id);db.items = db.items.filter(i => i.id !== id); await save(); return json(res, 200, { ok: true }); }
     if (req.method === 'POST' && /^\/api\/items\/[^/]+\/subtitles$/.test(pathname)) {
@@ -251,7 +278,7 @@ const server = http.createServer(async (req, res) => {
     throw fail('Endpoint not found.', 404);
   } catch (error) {
     if(res.destroyed)return;
-    if(!res.headersSent)json(res,error.status || 400,{error:error.message});
+    if(!res.headersSent)json(res,error.status || 400,{error:error.name==='TimeoutError'?'The live source did not respond in time. Try again later.':error.message});
     else res.destroy(); // A broken media response must end; later requests still work.
   }
 });

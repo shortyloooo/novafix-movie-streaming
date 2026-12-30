@@ -11,7 +11,7 @@ test('library, uploads, ranges, subtitles, catalogue sync, and disk persistence'
  const dir=await mkdtemp(path.join(tmpdir(),'novafix-test-'));
  let child,feedServer;
  t.after(async()=>{if(child && child.exitCode===null){child.kill();await once(child,'exit');}if(feedServer)await new Promise(r=>feedServer.close(r));await rm(dir,{recursive:true,force:true});});
- for(const name of ['server.mjs','lib.mjs','sources.mjs','relay.mjs','catalogue.mjs','policy.mjs','captions.mjs','downloads.mjs'])await cp(new URL('../'+name,import.meta.url),path.join(dir,name));
+ for(const name of ['server.mjs','lib.mjs','sources.mjs','relay.mjs','catalogue.mjs','policy.mjs','captions.mjs','downloads.mjs','bingr.mjs'])await cp(new URL('../'+name,import.meta.url),path.join(dir,name));
  await mkdir(path.join(dir,'public'));await writeFile(path.join(dir,'public/index.html'),'<h1>Test</h1>');
  child=spawn(process.execPath,['server.mjs'],{cwd:dir,env:{...process.env,PORT:'0',NOVAFIX_DISABLE_SOURCE_SYNC:'1',NOVAFIX_PUBLIC_URL:'https://cinema.home.example'},stdio:['ignore','pipe','pipe']});
  let output=''; child.stderr.on('data',d=>output+=d); const port=await new Promise((resolve,reject)=>{child.stdout.on('data',d=>{output+=d;const m=/localhost:(\d+)/.exec(output);if(m)resolve(Number(m[1]));});child.on('exit',code=>reject(new Error('Server exited '+code+': '+output)));setTimeout(()=>reject(new Error('Server startup timeout')),5000).unref();});

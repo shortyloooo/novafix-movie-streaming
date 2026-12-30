@@ -82,7 +82,7 @@ export function createDownloads({ directory, ffmpeg = process.env.NOVAFIX_FFMPEG
         const finish=async(code,problem)=>{
           if (settled) return; settled=true; clearTimeout(timer); active--;
           try {
-            if (problem?.code==='ENOENT') throw error('Downloads need FFmpeg. Run npm run setup:ffmpeg and restart Novafix. Docker includes FFmpeg.');
+            if (problem?.code==='ENOENT') throw error('Downloads need FFmpeg. Run npm run setup:ffmpeg and restart Novafix.');
             if (code!==0 || job.error) throw error(job.error || 'Preparation failed. Reopen the title to refresh its stream, or try without embedded subtitles.');
             const info=await stat(temp);
             if (info.size>maxBytes) throw error('This copy exceeds the configured download size limit.');

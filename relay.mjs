@@ -128,7 +128,7 @@ export async function serveStream(req,res,pathname,{request=upstream}={}){
  if(!resource)throw new Error('Unknown media resource.');
  if(resource.kind==='caption-segment'){const content=vttSegment(resource.cues,resource.start,resource.end,resource.timestamp);res.writeHead(200,{'Content-Type':'text/vtt; charset=utf-8','Cache-Control':'private, max-age=3600','Content-Length':Buffer.byteLength(content)});res.end(req.method==='HEAD'?undefined:content);return;}
  if(resource.content!==undefined){const content=resource.content;res.writeHead(200,{'Content-Type':resource.kind==='playlist'?'application/vnd.apple.mpegurl':'text/vtt; charset=utf-8','Cache-Control':'private, max-age=3600','Content-Length':Buffer.byteLength(content)});res.end(req.method==='HEAD'?undefined:content);return;}
- const headers={};if(req.headers.range)headers.Range=req.headers.range;
+ const headers={Referer:session.playback.provider==='bingr'?'https://bingr.st/':'https://bingebang.st/'};if(req.headers.range)headers.Range=req.headers.range;
  const controller=new AbortController();
  const disconnected=()=>controller.abort(new DOMException('Playback client disconnected.','AbortError'));
  res.once('close',disconnected);
@@ -199,6 +199,7 @@ async function streamTimeline(session,request) {
 }
 export async function packageCaptions(id,selection,{subtitles=[],readLocal,request=upstream}={}) {
  const session=getSession(id);
+ const send=request;request=(url,options={})=>send(url,{...options,headers:{Referer:session.playback.provider==='bingr'?'https://bingr.st/':'https://bingebang.st/',...options.headers}});
  if(session.playback.type!=='hls')throw new Error('TV subtitle packaging requires an HLS stream.');
  if(!['en','zh','zh-Hans','zh-Hant','dual','off'].includes(selection))throw new Error('Choose English, Chinese, dual captions, or off.');
  for(const subtitle of subtitles)session.subtitleDefinitions.set(subtitle.lang,subtitle);

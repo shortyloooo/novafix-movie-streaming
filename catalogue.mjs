@@ -16,7 +16,7 @@ export function catalogueOptions(input={}){
 }
 const aborted=()=>new DOMException('Catalogue request cancelled.','AbortError');
 
-export function createCatalogueBrowser({fetcher=fetch,requestGap=400,sourcePageLimit=SOURCE_PAGE_LIMIT,now=Date.now,cachePath=null,requestTimeout=10000,freshFor=15*60*1000,staleFor=24*60*60*1000}={}){
+export function createCatalogueBrowser({fetcher=fetch,requestGap=400,sourcePageLimit=SOURCE_PAGE_LIMIT,sourcePageSize=SOURCE_PAGE_SIZE,browsePageSize=BROWSE_PAGE_SIZE,mapMovie=catalogueMovie,mapSeries=catalogueSeries,provider='bingebang',now=Date.now,cachePath=null,requestTimeout=10000,pageTimeout=12000,freshFor=15*60*1000,staleFor=30*24*60*60*1000}={}){
  const pages=new Map(),plans=new Map(),views=new Map(),loading=new Map(),partialItems=new WeakSet(),pending=[];
  let active=0,lastRequest=-Infinity,dispatchTimer,saveTimer,dirty=false,generation=0,writes=Promise.resolve();
  const remember=(map,key,value,limit)=>{map.delete(key);map.set(key,value);while(map.size>limit)map.delete(map.keys().next().value);};
@@ -61,8 +61,8 @@ export function createCatalogueBrowser({fetcher=fetch,requestGap=400,sourcePageL
    if((await stat(cachePath)).size>8*1024*1024)return;
    const saved=JSON.parse(await readFile(cachePath,'utf8'));if(epoch!==generation)return;if(saved.version!==1||!Array.isArray(saved.entries))return;
    for(const [key,value]of saved.entries.slice(-64)){
-    if(typeof key!=='string'||!Number.isFinite(value?.updated)||now()-value.updated>staleFor||!Array.isArray(value.result?.items)||value.result.items.length>BROWSE_PAGE_SIZE)continue;
-    if(!value.result.items.every(item=>item.provider==='bingebang'&&contentAllowed(item)))continue;
+    if(typeof key!=='string'||!Number.isFinite(value?.updated)||now()-value.updated>staleFor||!Array.isArray(value.result?.items)||value.result.items.length>browsePageSize)continue;
+    if(!value.result.items.every(item=>item.provider===provider&&contentAllowed(item)))continue;
     views.set(key,value);
    }
   }catch(error){if(error.code!=='ENOENT')console.warn('Catalogue cache could not be read; using the source instead.');}
@@ -95,7 +95,7 @@ export function createCatalogueBrowser({fetcher=fetch,requestGap=400,sourcePageL
  async function makePlan(options,signal){
   const key=JSON.stringify([options.type,options.genre,options.from,options.to,options.sort==='hot']);let entry=plans.get(key);
   if(!entry||entry.expires<=now()||entry.controller.signal.aborted)entry=task(plans,key,async sig=>{
-   const base={genre:options.genre,type:options.type},capacity=SOURCE_PAGE_SIZE*sourcePageLimit;
+   const base={genre:options.genre,type:options.type},capacity=sourcePageSize*sourcePageLimit;
    const root=await raw({...base,from:options.from,to:options.to},sig);
    if(root.total<=capacity)return {total:root.total,buckets:[{from:options.from,to:options.to,count:root.total}]};
    if(options.sort==='hot')throw new Error('Choose a smaller year range to browse more shows by popularity.');
@@ -115,52 +115,52 @@ export function createCatalogueBrowser({fetcher=fetch,requestGap=400,sourcePageL
  }
  async function mapItems(rows,type,signal){
   let incomplete=false;const allowed=await filterCatalogueRows(rows,type,fetcher,{signal,timeoutMs:6000,onIncomplete:()=>{incomplete=true;},requestDetail:(url,options)=>schedule(()=>sourceRequest(url,{...options,fetcher}),signal)});
-  signal?.throwIfAborted();const items=allowed.flatMap(row=>{try{return [type==='tv'?catalogueSeries(row):catalogueMovie(row)];}catch{return [];}});if(incomplete)partialItems.add(items);return items;
+  signal?.throwIfAborted();const items=allowed.flatMap(row=>{try{return [type==='tv'?mapSeries(row):mapMovie(row)];}catch{return [];}});if(incomplete)partialItems.add(items);return items;
  }
  async function compute(options,signal){
-  const offset=(options.page-1)*BROWSE_PAGE_SIZE,sourcePage=Math.floor(offset/SOURCE_PAGE_SIZE)+1;
+  const offset=(options.page-1)*browsePageSize,sourcePage=Math.floor(offset/sourcePageSize)+1;
   if(options.query){
    if(sourcePage>sourcePageLimit)throw new Error('Please use a more specific title to narrow this search.');
    const data=await raw({query:options.query,page:sourcePage,type:options.type},signal);
-   const small=data.total<=SOURCE_PAGE_SIZE?await mapItems(data.rows,options.type,signal):null;
-   const total=small?small.length:data.total,totalPages=Math.ceil(total/BROWSE_PAGE_SIZE);
+   const small=data.total<=sourcePageSize?await mapItems(data.rows,options.type,signal):null;
+   const total=small?small.length:data.total,totalPages=Math.ceil(total/browsePageSize);
    if(options.page>Math.max(1,totalPages))throw new Error('That page is outside the search results.');
-   const items=small?small.slice(offset,offset+BROWSE_PAGE_SIZE):await mapItems(data.rows.slice(offset%SOURCE_PAGE_SIZE,offset%SOURCE_PAGE_SIZE+BROWSE_PAGE_SIZE),options.type,signal);if(small&&partialItems.has(small))partialItems.add(items);
-   return {items,total,page:options.page,totalPages,pageSize:BROWSE_PAGE_SIZE,query:options.query};
+   const items=small?small.slice(offset,offset+browsePageSize):await mapItems(data.rows.slice(offset%sourcePageSize,offset%sourcePageSize+browsePageSize),options.type,signal);if(small&&partialItems.has(small))partialItems.add(items);
+   return {items,total,page:options.page,totalPages,pageSize:browsePageSize,query:options.query};
   }
   // The source already returns correctly sorted early pages. Counting and
   // partitioning every year is only needed for a jump beyond its page cap.
   if(sourcePage<=sourcePageLimit){
-   const data=await raw({...options,page:sourcePage},signal),totalPages=Math.ceil(data.total/BROWSE_PAGE_SIZE);
+   const data=await raw({...options,page:sourcePage},signal),totalPages=Math.ceil(data.total/browsePageSize);
    if(options.page>Math.max(1,totalPages))throw new Error('That page is outside this catalogue selection.');
-   const start=offset%SOURCE_PAGE_SIZE,rows=data.rows.slice(start,start+BROWSE_PAGE_SIZE);
-   if(rows.length!==Math.min(BROWSE_PAGE_SIZE,Math.max(0,data.total-offset)))throw new Error('The source catalogue changed while paging. Refresh this selection and try again.');
-   return {items:await mapItems(rows,options.type,signal),total:data.total,page:options.page,totalPages,pageSize:BROWSE_PAGE_SIZE,query:'',sort:options.sort};
+   const start=offset%sourcePageSize,rows=data.rows.slice(start,start+browsePageSize);
+   if(rows.length!==Math.min(browsePageSize,Math.max(0,data.total-offset)))throw new Error('The source catalogue changed while paging. Refresh this selection and try again.');
+   return {items:await mapItems(rows,options.type,signal),total:data.total,page:options.page,totalPages,pageSize:browsePageSize,query:'',sort:options.sort};
   }
   if(options.sort==='hot')throw new Error('Choose a smaller year range to browse more shows by popularity.');
-  const plan=await makePlan(options,signal),totalPages=Math.ceil(plan.total/BROWSE_PAGE_SIZE);
+  const plan=await makePlan(options,signal),totalPages=Math.ceil(plan.total/browsePageSize);
   if(options.page>Math.max(1,totalPages))throw new Error('That page is outside this catalogue selection.');
   const ordered=[...plan.buckets].sort((a,b)=>a.from-b.from);if(options.sort==='latest')ordered.reverse();
-  let skip=offset,remaining=BROWSE_PAGE_SIZE;const rows=[];
+  let skip=offset,remaining=browsePageSize;const rows=[];
   for(const bucket of ordered){
    if(skip>=bucket.count){skip-=bucket.count;continue;}
    let position=skip;skip=0;
    while(remaining&&position<bucket.count){
-    const data=await raw({type:options.type,genre:options.genre,from:bucket.from,to:bucket.to,sort:options.sort,page:Math.floor(position/SOURCE_PAGE_SIZE)+1},signal);
-    const start=position%SOURCE_PAGE_SIZE,take=Math.min(remaining,bucket.count-position,SOURCE_PAGE_SIZE-start),part=data.rows.slice(start,start+take);
+    const data=await raw({type:options.type,genre:options.genre,from:bucket.from,to:bucket.to,sort:options.sort,page:Math.floor(position/sourcePageSize)+1},signal);
+    const start=position%sourcePageSize,take=Math.min(remaining,bucket.count-position,sourcePageSize-start),part=data.rows.slice(start,start+take);
     if(part.length!==take)throw new Error('The source catalogue changed while paging. Refresh this selection and try again.');
     rows.push(...part);position+=take;remaining-=take;
    }
    if(!remaining)break;
   }
-  return {items:await mapItems(rows,options.type,signal),total:plan.total,page:options.page,totalPages,pageSize:BROWSE_PAGE_SIZE,query:'',sort:options.sort};
+  return {items:await mapItems(rows,options.type,signal),total:plan.total,page:options.page,totalPages,pageSize:browsePageSize,query:'',sort:options.sort};
  }
  function load(options,key){
   let entry=loading.get(key);if(entry&&!entry.controller.signal.aborted)return entry;
   const epoch=generation;
   entry=task(loading,key,async signal=>{
    try{
-    const result=await compute(options,signal);signal.throwIfAborted();if(partialItems.has(result.items))result.partial=true;
+    const result=await compute(options,AbortSignal.any([signal,AbortSignal.timeout(pageTimeout)]));signal.throwIfAborted();if(partialItems.has(result.items))result.partial=true;
     if(epoch===generation){remember(views,key,{updated:now(),result},64);saveSoon();}
     return result;
    }catch(error){const old=views.get(key);if(old&&error.name!=='AbortError'){old.retryAfter=now()+60000;old.warning='Showing cached results. The source refresh failed: '+error.message;}throw error;}

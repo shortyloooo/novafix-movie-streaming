@@ -1,3 +1,4 @@
+import { localCataloguePage } from './catalogue-fallback.js';
 const $ = (q, root = document) => root.querySelector(q);
 const $$ = (q, root = document) => [...root.querySelectorAll(q)];
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -32,8 +33,9 @@ function refreshCatalogue({resetPage=true,force=false,immediate=false}={}){
   const key=catalogueParams().toString(),cached=cataloguePageCache.get(key);
   const previous=catalogue.key===key&&catalogue.items.length?catalogue:null;
   if(force)cataloguePageCache.clear();
-  const reusable=cached&&Date.now()-cached.updated<10*60*1000?cached.data:previous;
-  catalogue=reusable?{...reusable,key,loading:!!force,error:'',warning:''}:{...catalogue,key,loading:true,error:'',warning:'',items:[]};
+  const local=localCataloguePage(library.items,Object.fromEntries(catalogueParams()));
+  const reusable=cached&&Date.now()-cached.updated<10*60*1000?cached.data:previous|| (local.items.length?local:null);
+  catalogue=reusable?{...reusable,key,loading:!!force||!!reusable.localFallback,error:'',warning:reusable.localFallback?'Showing saved titles while contacting the live catalogue.':''}:{...catalogue,key,loading:true,error:'',warning:'',items:[]};
   render();const epoch=catalogueEpoch;
   catalogueTimer=setTimeout(()=>{if(epoch===catalogueEpoch)fetchCatalogue(force);},immediate||reusable?0:250);
 }
@@ -43,7 +45,7 @@ async function fetchCatalogue(force=false){
   const controller=new AbortController();catalogueAbort?.abort();catalogueAbort=controller;
   if(force)params.set('refresh','1');
   try{
-    const data=await api('/api/catalogue/'+(view==='series'?'series':'movies')+'?'+params,{signal:controller.signal});
+    const data=await api('/api/catalogue/'+(view==='series'?'series':'movies')+'?'+params,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(15000)])});
     if(epoch!==catalogueEpoch)return;
     catalogue={...data,key,loading:false,error:''};
     cataloguePageCache.delete(key);cataloguePageCache.set(key,{data,updated:Date.now()});
@@ -53,8 +55,8 @@ async function fetchCatalogue(force=false){
   }catch(error){
     if(epoch===catalogueEpoch&&error.name!=='AbortError'){
       catalogue.loading=false;
-      if(catalogue.items.length){catalogue.error='';catalogue.warning='Showing previously loaded results. '+error.message;catalogue.refreshing=false;}
-      else catalogue.error=error.message;
+      if(catalogue.items.length){catalogue.error='';catalogue.warning=(catalogue.localFallback?'Live catalogue unavailable. Showing matching saved titles only. ':'Showing previously loaded results. ')+(error.name==='TimeoutError'?'The source did not respond in time. Try Refresh catalogues later.':error.message);catalogue.refreshing=false;}
+      else catalogue.error=error.name==='TimeoutError'?'The live catalogue did not respond in time. Try Refresh catalogues later.':error.message;
       render();
     }
   }finally{if(catalogueAbort===controller)catalogueAbort=null;}
@@ -67,7 +69,7 @@ function renderCatalogue(){
   $('#catalogueHint').textContent=(searching?'Searching matching titles from 2001 onward. Anime is hidden.':'Movies and series from 2001 onward · Anime hidden · Browse by year or search for a title.')+(catalogue.warning?' '+catalogue.warning:catalogue.refreshing?' Showing cached results while the source refreshes.':'');
   $('#shelfKicker').textContent=isSeries?'FULL SERIES · SEASONS & EPISODES':'THE FULL MOVIE CATALOGUE';
   $('#shelfTitle').innerHTML=esc(searching?`Results for “${query}”`:isSeries?'Find your next series':'Movies from 2001 onward')+'<span>.</span>';
-  $('#collectionCount').textContent=catalogue.loading?(catalogue.items.length?'Updating…':'Loading…'):catalogue.error?'':catalogue.total.toLocaleString()+' source matches';
+  $('#collectionCount').textContent=catalogue.loading?(catalogue.items.length?'Updating…':'Loading…'):catalogue.error?'':(catalogue.estimatedTotal?'Up to ':'')+catalogue.total.toLocaleString()+(catalogue.localFallback?' saved matches':' source matches');
   $('#latestEpisodeSection').hidden=true;$('#continueSection').hidden=true;
   const pagination=$('#cataloguePagination');pagination.hidden=(catalogue.loading&&!catalogue.items.length) || !!catalogue.error || !catalogue.total;
   $('#movieGrid').setAttribute('aria-busy',String(catalogue.loading));
@@ -78,7 +80,7 @@ function renderCatalogue(){
   $('#cataloguePrev').disabled=catalogue.page<=1;$('#catalogueNext').disabled=catalogue.page>=catalogue.totalPages;
   $('#cataloguePageInput').value=catalogue.page;$('#cataloguePageInput').max=Math.max(1,catalogue.totalPages);
   $('#cataloguePageCount').textContent='of '+Math.max(1,catalogue.totalPages).toLocaleString();
-  $('#sourceStatus').textContent=catalogue.loading?(catalogue.items.length?'Updating the catalogue…':'Loading matching catalogue titles…'):catalogue.error?'BingeBang catalogue needs attention':'BingeBang · 2001 onward · Anime hidden';
+  $('#sourceStatus').textContent=catalogue.loading?(catalogue.items.length?'Updating the catalogue…':'Loading matching catalogue titles…'):catalogue.error?'BingeBang catalogue needs attention':catalogue.localFallback?'Saved catalogue · live source unavailable':(catalogue.activeSource||'Live catalogue')+' · 2001 onward · Anime hidden';
 }
 
 async function api(path, options = {}) {
@@ -100,7 +102,7 @@ async function toggleSaved(id) {
 }
 function card(item) {
   const isSaved = saved.has(item.id);
-  return `<article class="movie-card"><div class="card-art">${item.poster ? `<img src="${esc(item.poster)}" alt="${esc(item.title)} artwork" loading="lazy">` : `<div class="poster-placeholder">${esc(item.title.slice(0,2))}</div>`}<span class="card-badge">${item.type === 'series' ? 'TV SERIES' : item.type === 'episode' ? `S${item.season} · E${item.episode}` : view==='home' && item.trendingRank ? '#'+item.trendingRank+' TRENDING' : item.provider === 'bingebang' ? 'BINGEBANG' : item.sourceId === 'demo' ? 'OPEN MOVIE' : 'IN YOUR LIBRARY'}</span><button class="card-play" data-play="${item.id}" aria-label="Watch ${esc(item.title)}"><span class="play-circle">${icon('play')}</span></button><button class="card-list ${isSaved ? 'saved' : ''}" data-save="${item.id}" aria-label="${isSaved ? 'Remove' : 'Save'} ${esc(item.title)} ${isSaved ? 'from' : 'to'} my list" aria-pressed="${isSaved}">${icon(isSaved ? 'check' : 'plus')}</button><span class="card-runtime">${esc(item.duration)}</span></div><div class="card-info"><button class="card-title" data-play="${item.id}">${esc(item.title)}</button><div class="card-meta">${item.year ? `<span>${esc(item.year)}</span>` : ''}<span>${esc(item.genre.split(' · ')[0])}</span>${item.subtitles.length ? `<span class="card-sub">${item.subtitles.some(s => s.lang === 'en') && item.subtitles.some(s => s.lang.startsWith('zh')) ? 'EN / 中文' : item.subtitles.some(s => s.lang.startsWith('zh')) ? '中文' : 'EN'}</span>` : ''}</div></div></article>`;
+  return `<article class="movie-card"><div class="card-art">${item.poster ? `<img src="${esc(item.poster)}" alt="${esc(item.title)} artwork" loading="lazy">` : `<div class="poster-placeholder">${esc(item.title.slice(0,2))}</div>`}<span class="card-badge">${item.type === 'series' ? 'TV SERIES' : item.type === 'episode' ? `S${item.season} · E${item.episode}` : view==='home' && item.trendingRank ? '#'+item.trendingRank+' TRENDING' : item.provider ? item.provider.toUpperCase() : item.sourceId === 'demo' ? 'OPEN MOVIE' : 'IN YOUR LIBRARY'}</span><button class="card-play" data-play="${item.id}" aria-label="Watch ${esc(item.title)}"><span class="play-circle">${icon('play')}</span></button><button class="card-list ${isSaved ? 'saved' : ''}" data-save="${item.id}" aria-label="${isSaved ? 'Remove' : 'Save'} ${esc(item.title)} ${isSaved ? 'from' : 'to'} my list" aria-pressed="${isSaved}">${icon(isSaved ? 'check' : 'plus')}</button><span class="card-runtime">${esc(item.duration)}</span></div><div class="card-info"><button class="card-title" data-play="${item.id}">${esc(item.title)}</button><div class="card-meta">${item.year ? `<span>${esc(item.year)}</span>` : ''}<span>${esc(item.genre.split(' · ')[0])}</span>${item.subtitles.length ? `<span class="card-sub">${item.subtitles.some(s => s.lang === 'en') && item.subtitles.some(s => s.lang.startsWith('zh')) ? 'EN / 中文' : item.subtitles.some(s => s.lang.startsWith('zh')) ? '中文' : 'EN'}</span>` : ''}</div></div></article>`;
 }
 function render() {
   updateCounts();
@@ -137,13 +139,13 @@ function setView(next) {
   $$('[data-view]').forEach(el => { el.classList.toggle('active', el.dataset.view === view); if(el.dataset.view === view) el.setAttribute('aria-current','page'); else el.removeAttribute('aria-current'); });
   $$('.filter').forEach(el => el.classList.toggle('active', el.dataset.filter === 'all'));
   if(view==='home')$('#sortSelect').value='hot';
-  if(view==='series')$('#catalogueSort').value='hot';else if($('#catalogueSort').value==='hot')$('#catalogueSort').value='oldest';
+  if(view==='series')$('#catalogueSort').value='hot';else if($('#catalogueSort').value==='hot')$('#catalogueSort').value='latest';
   $('#searchScope').value=view==='series'?'series':'movies';$('#searchInput').placeholder=view==='series'?'Search series, e.g. Victorious…':'Search movies from 2001 onward…';
   document.body.classList.toggle('browsing', view !== 'home' || !!query);
   if(browsingCatalogue())refreshCatalogue({immediate:true});else{catalogueEpoch++;clearTimeout(catalogueTimer);clearTimeout(catalogueRefreshTimer);catalogueAbort?.abort();render();}
 }
 function updateHero() {
-  const candidates=library.items.filter(i=>i.type==='movie' && i.provider==='bingebang').sort((a,b)=>(a.trendingRank || 9999)-(b.trendingRank || 9999)||(b.heat || 0)-(a.heat || 0));
+  const candidates=library.items.filter(i=>i.type==='movie' && i.provider).sort((a,b)=>(a.trendingRank || 9999)-(b.trendingRank || 9999)||(b.heat || 0)-(a.heat || 0));
   const featured=candidates.find(i=>i.backdrop && i.poster) || candidates[0] || library.items.find(i=>i.sourceId==='demo' && i.title==='Sintel') || library.items.find(i=>i.type==='movie');
   $('#hero').hidden=!featured; $('#heroPlay').disabled=!featured; $('#heroList').disabled=!featured;
   if(!featured)return;
@@ -152,7 +154,7 @@ function updateHero() {
   $('#hero').classList.toggle('dynamic',!!featured.provider);
   $('#heroTitle').innerHTML=esc(featured.title)+'<span>.</span>';$('#heroTitle').classList.toggle('long',featured.title.length>28);
   $('.hero-art').src=featured.backdrop || featured.poster || '/assets/hero.jpg';$('.hero-art').alt=featured.title+' artwork';
-  $('.eyebrow').innerHTML='<span></span>'+ (featured.provider?'TRENDING NOW · BINGEBANG':'THE OPEN CINEMA COLLECTION');
+  $('.eyebrow').innerHTML='<span></span>'+ (featured.provider?'TRENDING NOW · '+featured.provider.toUpperCase():'THE OPEN CINEMA COLLECTION');
   $('.hero-overline').textContent=featured.provider?'Today’s hot movies, ranked by the source.':'A little courage. An extraordinary journey.';
   $('.hero-meta').innerHTML=[featured.year,featured.duration,featured.genre].filter(Boolean).map(v=>'<span>'+esc(v)+'</span>').join('<span class="meta-dot">·</span>');
   $('.hero-description').textContent=featured.description.length>220?featured.description.slice(0,217)+'…':featured.description;
@@ -160,11 +162,12 @@ function updateHero() {
   $('.hero-caption').innerHTML='<div><b>See what is hot right now.</b><br>'+(featured.provider?'Daily trending order · 2001 onward · No anime.':'Your couch is the best seat in the house.')+'</div>';
 }
 function renderWebsiteSource(){
-  const source=library.sources?.find(s=>s.id==='bingebang');if(!source)return;
-  $('#bingeEnabled').checked=source.enabled;$('#refreshSource').disabled=!!library.sourceSyncing;
-  const message=source.error ? source.error : library.sourceSyncing ? 'Refreshing live movies and episodes…' : source.lastSync ? `${source.count} trending titles refreshed · Last updated ${new Date(source.lastSync).toLocaleString()}` : 'Waiting for the first website scrape.';
+  const source=library.sources?.find(s=>s.id==='bingr'&&!s.error&&s.lastSync)||library.sources?.find(s=>s.id==='bingebang');if(!source)return;
+  $('#bingeEnabled').checked=library.sources.some(s=>s.enabled);$('#refreshSource').disabled=!!library.sourceSyncing;
+  const states=(library.sources||[]).map(s=>s.name+': '+(s.error?s.error:s.lastSync?'updated '+new Date(s.lastSync).toLocaleString():'waiting')).join(' · ');
+  const message=states+' · '+(source.error ? source.error : library.sourceSyncing ? 'Refreshing live movies and episodes…' : source.lastSync ? `${source.count} trending titles refreshed · Last updated ${new Date(source.lastSync).toLocaleString()}` : 'Waiting for the first website scrape.');
   $('#websiteStatus').textContent=message;$('#websiteStatus').classList.toggle('error',!!source.error);
-  $('#sourceStatus').textContent=source.error?'BingeBang needs attention · see Library & sources':library.sourceSyncing?'Refreshing the live catalogue…':source.lastSync?'BingeBang · 2001 onward · Movies & series · No anime':'Your personal cinema is ready.';
+  $('#sourceStatus').textContent=source.error?source.name+' needs attention · see Library & sources':library.sourceSyncing?'Refreshing the live catalogue…':source.lastSync?source.name+' · 2001 onward · Movies & series · No anime':'Your personal cinema is ready.';
 }
 async function load() { library = await api('/api/library'); render(); updateHero(); renderFeeds(); renderLan(); renderWebsiteSource(); if(browsingCatalogue())renderCatalogue(); if(library.sourceSyncing && startupRetries++<30)setTimeout(()=>load().catch(()=>{}),2000); }
 function saveProgress() {
@@ -246,8 +249,8 @@ async function play(id) {
   if(item.type==='series'){showSeries(item);return;}if($('#seriesDialog').open)close('seriesDialog');
   saveProgress();video.pause();if(hls){hls.destroy();hls=null;}video.removeAttribute('src');video.load();current={...item,subtitles:[...item.subtitles]};const captured=++captionEpoch;playbackSession=null;captionsInHls=false;captionReadySelection=null;captionPreparation++;$('#tvCaptionStatus').textContent='';$('#downloadButton').disabled=true;
   $('#playerTitle').textContent=item.type==='episode'?`${item.series ? item.series+' · ' : ''}S${item.season} E${item.episode} — ${item.title}`:item.title;
-  $('#playerDescription').textContent=item.description;$('#playerCredit').textContent=item.provider?'Open title on BingeBang ↗':item.credit;$('#playerCredit').href=item.sourcePage || item.creditUrl || '#';$('#playerCredit').hidden=!item.provider&&!item.credit;
-  $('#playerNote').textContent=item.provider?'Finding a working stream on BingeBang…':'';$('#findSubtitles').hidden=!item.provider;
+  $('#playerDescription').textContent=item.description;$('#playerCredit').textContent=item.provider?'Open title on '+(item.provider==='bingr'?'Bingr':'BingeBang')+' ↗':item.credit;$('#playerCredit').href=item.sourcePage || item.creditUrl || '#';$('#playerCredit').hidden=!item.provider&&!item.credit;
+  $('#playerNote').textContent=item.provider?'Finding a working stream on '+(item.provider==='bingr'?'Bingr':'BingeBang')+'…':'';$('#findSubtitles').hidden=!item.provider;
   video.poster=item.backdrop || item.poster;updatePlayerList();open('playerDialog');
   renderPlayerEpisodes(item);
   if(item.type==='episode' && !seriesEpisodes.some(e=>e.series===item.series && e.season===item.season)){
@@ -265,7 +268,7 @@ async function play(id) {
     if(!prepared)mountPlayback(playback.url,{time:history[id]?.time||0});
     $('#downloadButton').disabled=false;
     if(activePlaybackType!=='hls')$('#tvCaptionStatus').textContent='For TV captions with this file, use TV-safe copy below.';
-    $('#playerNote').textContent=item.provider?`Source: BingeBang · Server: ${playback.server||'Auto'}. ${current.subtitles.length?'Choose subtitles before AirPlay.':'Use Find EN / 中文 or upload a subtitle file, then choose your language before AirPlay.'}`:'';
+    $('#playerNote').textContent=item.provider?`Source: ${item.provider==='bingr'?'Bingr':'BingeBang'} · Server: ${playback.server||'Auto'}. ${current.subtitles.length?'Choose subtitles before AirPlay.':'Use Find EN / 中文 or upload a subtitle file, then choose your language before AirPlay.'}`:'';
     try{await video.play();}catch(error){if(error.name==='NotAllowedError')$('#playerNote').textContent+=' Press play to start.';}
   }catch(error){if(captured===captionEpoch)$('#playerNote').textContent=error.message+' You can open the source page below.';}
 }

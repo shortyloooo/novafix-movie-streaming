@@ -1,5 +1,7 @@
 import { MIN_MOVIE_YEAR, titleYear, genreIds, animeStatus } from './policy.mjs';
 import { createHash } from 'node:crypto';
+import {gunzipSync} from 'node:zlib';
+import {toVtt} from './lib.mjs';
 
 export const BINGE_ORIGIN = 'https://bingebang.st';
 // This is the public response format used by the site's ordinary web player,
@@ -159,6 +161,15 @@ export async function findSubtitle(playback, item, lang, fetcher = fetch) {
   if(!Array.isArray(results)||!results.length)throw new Error(`No ${lang==='en'?'English':'Chinese'} subtitles were found for this title yet.`);
   const match=results.sort((a,b)=>(Number(b.SubDownloadsCnt)||0)-(Number(a.SubDownloadsCnt)||0)).find(s=>/^\d+$/.test(String(s.IDSubtitleFile)));
   if(!match)throw new Error('No compatible subtitle result was found.');
+  if(playback.provider==='bingr'){
+    const url=new URL(match.SubDownloadLink||'https://dl.opensubtitles.org/');
+    if(!['http:','https:'].includes(url.protocol)||url.hostname!=='dl.opensubtitles.org'||!url.pathname.startsWith('/'))throw new Error('The subtitle provider did not supply a supported download link. Upload an SRT or VTT file instead.');
+    url.protocol='https:';
+    const response=await fetcher(url.href,{signal:AbortSignal.timeout(15000)});if(!response.ok)throw new Error('Subtitle download is unavailable. Upload an SRT or VTT file instead.');
+    const reader=response.body.getReader(),chunks=[];let length=0;for(;;){const {done,value}=await reader.read();if(done)break;length+=value.length;if(length>3*1024*1024){await reader.cancel();throw new Error('Subtitle file is too large.');}chunks.push(value);}
+    let bytes=Buffer.concat(chunks);if(bytes[0]===0x1f&&bytes[1]===0x8b)bytes=gunzipSync(bytes,{maxOutputLength:5*1024*1024});
+    return {lang,label:lang==='en'?'English':'中文',content:toVtt(bytes.toString('utf8'))};
+  }
   const subtitle=await request('/api/player/subtitle?id='+match.IDSubtitleFile,{ticket:playback.ticket,fetcher});
   if(!subtitle.ok || typeof subtitle.vtt!=='string')throw new Error('Subtitle download failed. You can upload an SRT or VTT file.');
   return {lang,label:lang==='en'?'English':'中文',content:subtitle.vtt};
